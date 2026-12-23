@@ -1,0 +1,60 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+permissions: {}
+
+env:
+  BLOOD: 0.0.20
+  BLOOD_SHA256: 84c56ebaf9043debfb346ecb1e1463bfe58f95ad533884f2b26b890d7d7d91c7
+  BLOOD_CC: clang
+  PROGRAM: bloodink-linux-x86_64
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # for the release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The drawings are the test corpus.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Sheraff/whiteboard-comics
+          path: whiteboard-comics
+          persist-credentials: false
+      - name: Install Blood, musl and FFmpeg
+        run: |
+          curl -fsSL --retry 3 -o blood.tar.gz "https://github.com/anomalyco/blood/releases/download/v$BLOOD/blood-$BLOOD-linux-x86_64.tar.gz"
+          echo "$BLOOD_SHA256  blood.tar.gz" | sha256sum --check
+          mkdir "$RUNNER_TEMP/blood"
+          tar -xzf blood.tar.gz -C "$RUNNER_TEMP/blood"
+          rm blood.tar.gz
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends musl-dev ffmpeg
+      - run: blood check
+      - run: blood test
+      - name: Build a static program
+        run: |
+          blood build --target x86_64-linux-musl -o bloodink
+          file bloodink | grep 'statically linked'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26.14.0
+      - name: Make all animations and decode them
+        run: node tests/media.ts --every 20 whiteboard-comics
+      - name: Release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mv bloodink "$PROGRAM"
+          sha256sum "$PROGRAM" | tee "$PROGRAM.sha256"
+          gh release create "$GITHUB_REF_NAME" "$PROGRAM" "$PROGRAM.sha256" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes
