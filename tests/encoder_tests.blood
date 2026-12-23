@@ -25,15 +25,117 @@ test "coefficients become the bits they should" {
     assert w.bytes.view_of().eq(want)
 }
 
+@overflow(wrap)
+priv fn shuffled(state: u64) -> u64 { state * 6_364_136_223_846_793_005 + 1_442_695_040_888_963_407 }
+
+/// Samples that look random but are the same every time.
+priv fn random_bytes(mut state: u64, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..count {
+        state = shuffled(state)
+        out.push((state >> 40).to_u8())
+    }
+    out
+}
+
+test "small blocks are found and put back in every place" {
+    let state = 1u64
+    let from = random_bytes(mut state, 384)
+    let to = std.Vec.filled(384, 0u8)
+    for at in 0..24 {
+        let (corner, stride) = if at < 16 { (at / 4 * 64 + at % 4 * 4, 16u64) } else { (chroma_corner((at - 16) / 4, at % 4), 8u64) }
+        let small = load_small(from, corner, stride)
+        for i in 0..16 { assert small.lane(i) == from[corner + i / 4 * stride + i % 4] }
+        store_small(small, mut to, corner, stride)
+    }
+    assert to == from
+}
+
+test "the effort is the sum of a Hadamard transform" {
+    let state = 2u64
+    for round in 0..200 {
+        let (a, b) = (random_bytes(mut state, 16), random_bytes(mut state, 16))
+        // The largest differences there can be, too.
+        if round < 16 {
+            for i in 0..16 {
+                a[i] = if (i & round).popcount() % 2 == 0 { 255 } else { 0 }
+                b[i] = 255 - a[i]
+            }
+        }
+        let d = [0i32; 16]
+        for i in 0..16 { d[i] = a[i].to_i32() - b[i].to_i32() }
+        hadamard(mut d)
+        let sum: i32 = 0
+        for i in 0..16 { sum += d[i].abs() }
+        assert effort(std.simd.u8x16.load_slice(a, 0), std.simd.u8x16.load_slice(b, 0)) == sum / 2
+    }
+}
+
 test "the transform comes back" {
     let q = Quantizer.new(4, true)
-    let block = [0i32; 16]
-    for i in 0..16 { block[i] = (i * 37 % 101).to_i32() * 5 - 250 }
-    let b = block
-    forward(mut b)
-    for i in 0..16 { b[i] = q.level(b[i], i) * q.multiply[i] }
-    inverse(mut b)
-    for i in 0..16 { assert (b[i] - block[i]).abs() <= 1 }
+    let state = 3u64
+    for _ in 0..200 {
+        let (a, b) = (random_bytes(mut state, 16), random_bytes(mut state, 16))
+        let (source, guess) = (std.simd.u8x16.load_slice(a, 0), std.simd.u8x16.load_slice(b, 0))
+        let levels = [0i32; 16]
+        let (first, any) = code_small_block(source, guess, q, mut levels, false)
+        let sum: i32 = 0
+        for i in 0..16 { sum += a[i].to_i32() - b[i].to_i32() }
+        assert first == sum && any
+        let shown = rebuild_small_block(guess, q, levels, any, 0).to_array()
+        for i in 0..16 { assert (shown[i].to_i32() - a[i].to_i32()).abs() <= 1 }
+        // Without the average, everything but the average comes back.
+        let (_, _) = code_small_block(source, guess, q, mut levels, true)
+        assert levels[0] == 0
+    }
+    let same = std.simd.u8x16.splat(77)
+    let levels = [5i32; 16]
+    let (first, any) = code_small_block(same, same, q, mut levels, false)
+    assert first == 0 && !any && levels == [0i32; 16]
+}
+
+test "neighbours are averaged like the standard says" {
+    let state = 4u64
+    for _ in 0..200 {
+        let x = random_bytes(mut state, 16)
+        let at = [0u8; 16]
+        for i in 0..16 { at[i] = x[i] }
+        let e = Edge.of(at, true, true)
+        for i in 0..13 {
+            let (a, b, c) = (at[i].to_u32(), at[i + 1].to_u32(), at[i + 2].to_u32())
+            assert e.pairs.lane(i).to_u32() == (a + b + 1) / 2
+            assert e.smooth.lane(i).to_u32() == (a + 2 * b + c + 2) / 4
+        }
+    }
+}
+
+test "every direction of prediction points the right way" {
+    // Left neighbours are 10, 20, 30 and 40 from the top, the corner is 50, and above are 60 to 130.
+    let at: [u8; 16] = [40, 40, 30, 20, 10, 50, 60, 70, 80, 90, 100, 110, 120, 130, 130, 130]
+    let e = Edge.of(at, true, true)
+    let first_row = [[60u8, 70, 80, 90], [10, 10, 10, 10], [50, 50, 50, 50], [70, 80, 90, 100], [43, 60, 70, 80], [55, 65, 75, 85], [30, 43, 60, 70], [65, 75, 85, 95], [15, 20, 25, 30]]
+    let last_row = [[60u8, 70, 80, 90], [40, 40, 40, 40], [50, 50, 50, 50], [100, 110, 120, 128], [30, 20, 23, 43], [20, 43, 60, 70], [35, 30, 25, 20], [80, 90, 100, 110], [40, 40, 40, 40]]
+    for mode in 0..9 {
+        let block = e.guess(mode)
+        for x in 0..4 {
+            assert block.lane(x) == first_row[mode][x]
+            assert block.lane(12 + x) == last_row[mode][x]
+        }
+    }
+}
+
+test "distances of quarters add up" {
+    let state = 5u64
+    let (a, b) = (random_bytes(mut state, 384), random_bytes(mut state, 384))
+    let quarters = quarter_distances(a, b)
+    let want = [0u32; 4]
+    for i in 0..384 {
+        let (x, y) = if i < 256 { (i % 16 / 8, i / 128) } else { (i % 8 / 4, i % 64 / 32) }
+        let d = a[i].to_i32() - b[i].to_i32()
+        want[y * 2 + x] += (d * d).to_u32()
+    }
+    assert quarters == want
+    assert distance(a, b, 0, 384) == want[0] + want[1] + want[2] + want[3]
 }
 
 test "palettes give the busiest pen the most colors" {

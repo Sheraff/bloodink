@@ -1,0 +1,327 @@
+/// Blocks of 4 by 4 samples as vectors: what the video encoder spends most of its time on.
+namespace bloodink
+
+/// Sixteen samples, row by row.
+@inline
+fn load_small(from: [u8], at: u64, stride: u64) -> simd<u8, 16> {
+    if stride == 16 {
+        let a = std.simd.u8x16.load_slice(from, at).to_array()
+        let b = std.simd.u8x16.load_slice(from, at + 16).to_array()
+        let c = std.simd.u8x16.load_slice(from, at + 32).to_array()
+        let d = std.simd.u8x16.load_slice(from, at + 48).to_array()
+        std.simd.u8x16.from_array([
+            a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3], c[0], c[1], c[2], c[3], d[0], d[1], d[2], d[3],
+        ])
+    } else {
+        // Two rows of eight at a time, from the start of the row so as not to read past the end.
+        let from_row = at / 8 * 8
+        let a = std.simd.u8x16.load_slice(from, from_row).to_array()
+        let c = std.simd.u8x16.load_slice(from, from_row + 16).to_array()
+        if at % 8 == 0 {
+            std.simd.u8x16.from_array([
+                a[0], a[1], a[2], a[3], a[8], a[9], a[10], a[11], c[0], c[1], c[2], c[3], c[8], c[9], c[10], c[11],
+            ])
+        } else {
+            std.simd.u8x16.from_array([
+                a[4], a[5], a[6], a[7], a[12], a[13], a[14], a[15], c[4], c[5], c[6], c[7], c[12], c[13], c[14], c[15],
+            ])
+        }
+    }
+}
+
+@inline
+fn store_small(v: simd<u8, 16>, mut to: [u8], at: u64, stride: u64) {
+    let a = v.to_array()
+    for y in 0..4 {
+        for x in 0..4 { to[at + y * stride + x] = a[y * 4 + x] }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn halves(v: simd<i16, 16>) -> (simd<i16, 8>, simd<i16, 8>) {
+    let a = v.to_array()
+    (
+        std.simd.i16x8.from_array([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]]),
+        std.simd.i16x8.from_array([a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]]),
+    )
+}
+
+@inline
+priv fn zip_low(p: simd<i16, 8>, q: simd<i16, 8>) -> simd<i16, 8> {
+    let (a, b) = (p.to_array(), q.to_array())
+    std.simd.i16x8.from_array([a[0], b[0], a[1], b[1], a[2], b[2], a[3], b[3]])
+}
+
+@inline
+priv fn zip_high(p: simd<i16, 8>, q: simd<i16, 8>) -> simd<i16, 8> {
+    let (a, b) = (p.to_array(), q.to_array())
+    std.simd.i16x8.from_array([a[4], b[4], a[5], b[5], a[6], b[6], a[7], b[7]])
+}
+
+@inline
+@overflow(wrap)
+priv fn difference(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<i16, 16> {
+    std.simd.i16x16.widen_u8(a) - std.simd.i16x16.widen_u8(b)
+}
+
+/// How many bits a difference is likely to need: the sum of its frequencies, by the Hadamard transform.
+///
+/// Each of four steps adds and subtracts the halves of the block, then shuffles them like cards, so that the next step
+/// pairs other samples. The frequencies end up out of order, which their sum does not mind.
+@inline
+@overflow(wrap)
+fn effort(source: simd<u8, 16>, guess: simd<u8, 16>) -> i32 {
+    let (a, b) = halves(difference(source, guess))
+    for _ in 0..3 {
+        let (sum, rest) = (a + b, a - b)
+        a = zip_low(sum, rest)
+        b = zip_high(sum, rest)
+    }
+    let zero = std.simd.i16x8.splat(0)
+    let one = std.simd.i16x8.splat(1)
+    let (sum, rest) = (a + b, a - b)
+    let total = std.simd.i16x8.max(sum, zero - sum).madd(one) + std.simd.i16x8.max(rest, zero - rest).madd(one)
+    total.reduce_add() / 2
+}
+
+priv struct Rows { a: simd<i32, 4>, b: simd<i32, 4>, c: simd<i32, 4>, d: simd<i32, 4> }
+
+@inline
+priv fn Rows.turned(r: Rows) -> Rows {
+    let (a, b, c, d) = (r.a.to_array(), r.b.to_array(), r.c.to_array(), r.d.to_array())
+    Rows {
+        a: std.simd.i32x4.from_array([a[0], b[0], c[0], d[0]])
+        b: std.simd.i32x4.from_array([a[1], b[1], c[1], d[1]])
+        c: std.simd.i32x4.from_array([a[2], b[2], c[2], d[2]])
+        d: std.simd.i32x4.from_array([a[3], b[3], c[3], d[3]])
+    }
+}
+
+@inline
+priv fn Rows.of(b: [i32; 16]) -> Rows {
+    Rows {
+        a: std.simd.i32x4.load_slice(b, 0), b: std.simd.i32x4.load_slice(b, 4)
+        c: std.simd.i32x4.load_slice(b, 8), d: std.simd.i32x4.load_slice(b, 12)
+    }
+}
+
+/// One direction of the transform.
+@inline
+@overflow(wrap)
+priv fn Rows.forward(r: Rows) -> Rows {
+    let (a, d, c, e) = (r.a + r.d, r.a - r.d, r.b + r.c, r.b - r.c)
+    Rows { a: a + c, b: d + d + e, c: a - c, d: d - e - e }
+}
+
+@inline
+@overflow(wrap)
+priv fn Rows.inverse(r: Rows) -> Rows {
+    let one = std.simd.i32x4.splat(1)
+    let (a, c, d, e) = (r.a + r.c, r.a - r.c, (r.b >> one) - r.d, r.b + (r.d >> one))
+    Rows { a: a + e, b: c + d, c: c - d, d: a - e }
+}
+
+/// Transforms and quantizes what is missing from a guess. The levels go to `levels`, from low to high frequency. Returns
+/// the lowest frequency, and whether any level is not zero. With `average`, the lowest frequency is left out of both.
+@overflow(wrap)
+fn code_small_block(source: simd<u8, 16>, guess: simd<u8, 16>, q: Quantizer, mut levels: [i32], average: bool) -> (i32, bool) {
+    let d = difference(source, guess).to_array()
+    let rows = Rows {
+        a: std.simd.i32x4.from_array([d[0].to_i32(), d[1].to_i32(), d[2].to_i32(), d[3].to_i32()])
+        b: std.simd.i32x4.from_array([d[4].to_i32(), d[5].to_i32(), d[6].to_i32(), d[7].to_i32()])
+        c: std.simd.i32x4.from_array([d[8].to_i32(), d[9].to_i32(), d[10].to_i32(), d[11].to_i32()])
+        d: std.simd.i32x4.from_array([d[12].to_i32(), d[13].to_i32(), d[14].to_i32(), d[15].to_i32()])
+    }
+    let f = rows.forward().turned().forward().turned()
+    let first = f.a.lane(0)
+    if average {
+        let a = f.a.to_array()
+        f.a = std.simd.i32x4.from_array([0, a[1], a[2], a[3]])
+    }
+    let zero = std.simd.i32x4.splat(0)
+    let round = std.simd.i32x4.splat(q.round)
+    let shift = std.simd.i32x4.splat(q.shift)
+    let out = [0i32; 16]
+    let any = false
+    for (y, row) in [(0u64, f.a), (4, f.b), (8, f.c), (12, f.d)] {
+        let size = (std.simd.i32x4.max(row, zero - row) * std.simd.i32x4.load_slice(q.divide, y) + round) >> shift
+        any = any || (size > zero).bitmask() != 0
+        std.simd.i32x4.select(row < zero, zero - size, size).store_slice(mut out, y)
+    }
+    if any {
+        for i in 0..16 { levels[i] = out[ZIGZAG[i].to_u64()] }
+    } else {
+        std.slice.fill(mut levels, 0)
+    }
+    (first, any)
+}
+
+/// What a decoder makes of a guess and levels, of which there are none unless `any`. `average` is the lowest frequency if it
+/// was left out, already dequantized.
+@overflow(wrap)
+fn rebuild_small_block(guess: simd<u8, 16>, q: Quantizer, levels: [i32], any: bool, average: i32) -> simd<u8, 16> {
+    if !any && average == 0 { return guess }
+    let b = [0i32; 16]
+    if any {
+        for i in 0..16 {
+            let place = ZIGZAG[i].to_u64()
+            b[place] = levels[i] * q.multiply[place]
+        }
+    }
+    b[0] += average
+    // The order of the directions matters here, because of the rounding.
+    let r = Rows.of(b).turned().inverse().turned().inverse()
+    let half = std.simd.i32x4.splat(32)
+    let six = std.simd.i32x4.splat(6)
+    let was = guess.to_array()
+    let out = [0u8; 16]
+    for (y, row) in [(0u64, r.a), (4, r.b), (8, r.c), (12, r.d)] {
+        let more = ((row + half) >> six).to_array()
+        for x in 0..4 { out[y + x] = clip(was[y + x].to_i32() + more[x]) }
+    }
+    std.simd.u8x16.from_array(out)
+}
+
+/// The squared differences of the four quarters of a block, luma and chroma together.
+@overflow(wrap)
+fn quarter_distances(a: [u8], b: [u8]) -> [u32; 4] {
+    let sums = [std.simd.i32x8.splat(0); 2]
+    let tints = [std.simd.i32x8.splat(0); 2]
+    for i in 0..24 {
+        let d = difference(std.simd.u8x16.load_slice(a, i * 16), std.simd.u8x16.load_slice(b, i * 16))
+        let square = d.madd(d)
+        // A row of luma, and then two rows of chroma.
+        if i < 16 { sums[i / 8] = sums[i / 8] + square } else { tints[i / 2 % 2] = tints[i / 2 % 2] + square }
+    }
+    let out = [0u32; 4]
+    for half in 0..2 {
+        let (s, t) = (sums[half].to_array(), tints[half].to_array())
+        out[half * 2] = (s[0] + s[1] + s[2] + s[3] + t[0] + t[1] + t[4] + t[5]).to_u32()
+        out[half * 2 + 1] = (s[4] + s[5] + s[6] + s[7] + t[2] + t[3] + t[6] + t[7]).to_u32()
+    }
+    out
+}
+
+/// The squared differences of `a` and `b` between two places that are a multiple of 16 apart.
+@overflow(wrap)
+fn distance(a: [u8], b: [u8], from: u64, to: u64) -> u32 {
+    let sum = std.simd.i32x8.splat(0)
+    let at = from
+    while at < to {
+        let d = difference(std.simd.u8x16.load_slice(a, at), std.simd.u8x16.load_slice(b, at))
+        sum = sum + d.madd(d)
+        at += 16
+    }
+    sum.reduce_add().to_u32()
+}
+
+/// The samples around a 4 by 4 block, from its bottom left corner, up, over the corner, and to the right: four on the left,
+/// one, and eight above. The first and the last are there twice. All directions of prediction read these, the
+/// averages of two neighbours, or smoothed ones that also have the next neighbours in them.
+@derive(Copy)
+struct Edge {
+    plain: simd<u8, 16>
+    pairs: simd<u8, 16>
+    smooth: simd<u8, 16>
+    left: bool
+    above: bool
+}
+
+@inline
+@overflow(wrap)
+fn Edge.of(x: [u8; 16], left: bool, above: bool) -> Edge {
+    let plain = std.simd.u8x16.from_array(x)
+    let next = std.simd.u8x16.alignr(plain, plain, 1)
+    let after = std.simd.u8x16.alignr(plain, plain, 2)
+    let one = std.simd.u8x16.splat(1)
+    // Averages that round up, and down, without leaving bytes.
+    let pairs = (plain | next) - ((plain ^ next) >> one)
+    let around = (plain & after) + ((plain ^ after) >> one)
+    let smooth = (next | around) - ((next ^ around) >> one)
+    Edge { plain, pairs, smooth, left, above }
+}
+
+fn Edge.allows(e: Edge, mode: u64) -> bool {
+    match mode {
+        0 | 3 | 7 => e.above,
+        1 | 8 => e.left,
+        2 => true,
+        _ => e.left && e.above,
+    }
+}
+
+/// The block predicted in one of nine ways (clause 8.3.1.2).
+@inline
+fn Edge.guess(e: Edge, mode: u64) -> simd<u8, 16> {
+    if mode == AVERAGE.to_u64() { return std.simd.u8x16.splat(e.average()) }
+    e.plain.swizzle(std.simd.u8x16.load_slice(PICKS, mode * 48))
+        | e.pairs.swizzle(std.simd.u8x16.load_slice(PICKS, mode * 48 + 16))
+        | e.smooth.swizzle(std.simd.u8x16.load_slice(PICKS, mode * 48 + 32))
+}
+
+@overflow(wrap)
+priv fn Edge.average(e: Edge) -> u8 {
+    let x = e.plain.to_array()
+    let left = x[1].to_u32() + x[2].to_u32() + x[3].to_u32() + x[4].to_u32()
+    let above = x[6].to_u32() + x[7].to_u32() + x[8].to_u32() + x[9].to_u32()
+    if e.left && e.above {
+        ((left + above + 4) >> 3).to_u8()
+    } else if e.left {
+        ((left + 2) >> 2).to_u8()
+    } else if e.above {
+        ((above + 2) >> 2).to_u8()
+    } else {
+        128
+    }
+}
+
+/// Which plain, paired, or smoothed neighbour each sample is, for every direction. All but one of the three are
+/// out of range, which gives zero.
+priv const PICKS: [u8; 432] = picks()
+
+priv fn picks() -> [u8; 432] {
+    let out = [0xffu8; 432]
+    for mode in 0..9 {
+        for y in 0..4 {
+            for x in 0..4 {
+                let (plain, pair, smooth) = (0u64, 16u64, 32u64)
+                let (table, place) = match mode {
+                    0 => (plain, 6 + x),
+                    1 => (plain, 4 - y),
+                    3 => (smooth, 6 + x + y),
+                    4 => (smooth, 4 + x - y),
+                    5 => if 2 * x + 1 < y {
+                        (smooth, 5 - y)
+                    } else if 2 * x + 1 == y {
+                        (smooth, 4u64)
+                    } else if y % 2 == 0 {
+                        (pair, 5 + x - y / 2)
+                    } else {
+                        (smooth, 4 + x - y / 2)
+                    },
+                    6 => if 2 * y + 1 < x {
+                        (smooth, 3 + x)
+                    } else if 2 * y + 1 == x {
+                        (smooth, 4u64)
+                    } else if x % 2 == 0 {
+                        (pair, 4 + x / 2 - y)
+                    } else {
+                        (smooth, 4 + x / 2 - y)
+                    },
+                    7 => (if y % 2 == 0 { pair } else { smooth }, 6 + x + y / 2),
+                    8 => if y + x / 2 >= 3 {
+                        (pair, 0u64)
+                    } else if x % 2 == 0 {
+                        (pair, 3 - y - x / 2)
+                    } else {
+                        (smooth, 2 - y - x / 2)
+                    },
+                    _ => (plain, 16u64),
+                }
+                if mode != 2 { out[mode * 48 + table + y * 4 + x] = place.to_u8() }
+            }
+        }
+    }
+    out
+}

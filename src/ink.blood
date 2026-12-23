@@ -57,6 +57,8 @@ struct Layer {
     slot_of: Vec<u16>
     tile_of: Vec<u16>
     masks: Vec<u64>
+    /// Which pixels have all their samples under ink, one bit each, for every row of a slot.
+    full: Vec<u16>
     /// The canvas below the ink.
     under: Vec<u32>
     /// Slots that have changed since they were last painted.
@@ -74,6 +76,7 @@ fn Layer.new() -> Layer {
         slot_of: std.Vec.filled(TILES, NO_SLOT)
         tile_of: []
         masks: []
+        full: Vec.with_capacity<u16>(TILES * 16)
         under: []
         fresh: []
         is_fresh: []
@@ -87,6 +90,7 @@ fn Layer.lift(mut l: Layer) {
     for tile in l.tile_of { l.slot_of[tile] = NO_SLOT }
     l.tile_of.clear()
     l.masks.clear()
+    l.full.clear()
     l.under.clear()
     l.fresh.clear()
     l.is_fresh.clear()
@@ -95,6 +99,7 @@ fn Layer.lift(mut l: Layer) {
 /// Forgets the ink, but stays in place.
 fn Layer.wipe(mut l: Layer) {
     std.slice.fill(mut l.masks, 0)
+    std.slice.fill(mut l.full, 0)
     for slot in 0..l.tile_of.len() { l.refresh(slot) }
 }
 
@@ -114,6 +119,7 @@ fn Layer.slot(mut l: Layer, canvas: Canvas, tile: u64) -> u64 {
     l.tile_of.push(tile.to_u16())
     l.is_fresh.push(false)
     lengthen(mut l.masks, (slot + 1) * TILE_PIXELS, 0)
+    lengthen(mut l.full, (slot + 1) * 16, 0)
     append(mut l.under, canvas.pixels.view(tile))
     slot
 }
@@ -267,6 +273,7 @@ fn Layer.stamp<S: Shape + std.Copy>(mut l: Layer, canvas: Canvas, shape: S) {
             let to = std.num.min(y1 - tile_y, 16)
             let changed = false
             let masks = l.masks.slice_mut(slot * TILE_PIXELS, (slot + 1) * TILE_PIXELS)
+            let full = l.full.slice_mut(slot * 16, (slot + 1) * 16)
             let xs: [f32] = l.sample_x
             let ys: [f32] = l.sample_y
             let near_x = std.simd.f32x8.splat(tile_x.to_f32()) + lanes
@@ -274,17 +281,17 @@ fn Layer.stamp<S: Shape + std.Copy>(mut l: Layer, canvas: Canvas, shape: S) {
                 let middle_y = std.simd.f32x8.splat((tile_y + y).to_f32() + 0.5)
                 let a = shape.distances(near_x, middle_y)
                 let b = shape.distances(near_x + eight, middle_y)
-                let touched = ((a < far).bitmask() | (b < far).bitmask() << 8) & inside_box
+                let touched = ((a < far).bitmask() | (b < far).bitmask() << 8) & inside_box & ~full[y].to_u32()
                 if touched == 0 { continue }
                 if l.role == Role.Masked { touched &= l.cover.shown(tile_x, tile_y + y) }
-                let covered = ((a <= deep).bitmask() | (b <= deep).bitmask() << 8) & inside_box
+                let covered = ((a <= deep).bitmask() | (b <= deep).bitmask() << 8) & touched
                 let line = y * 16
+                let filled = covered
                 let left_over = touched
                 while left_over != 0 {
                     let x = left_over.trailing_zeros().to_u64()
                     left_over &= left_over - 1
                     let old = masks[line + x]
-                    if old == FULL { continue }
                     let new = old
                     if (covered >> x.to_u32()) & 1 == 1 {
                         new = FULL
@@ -297,11 +304,13 @@ fn Layer.stamp<S: Shape + std.Copy>(mut l: Layer, canvas: Canvas, shape: S) {
                             new |= hit.bitmask().to_u64() << (i * 8)
                         }
                     }
+                    if new == FULL { filled |= 1u32 << x.to_u32() }
                     if new != old {
                         masks[line + x] = new
                         changed = true
                     }
                 }
+                full[y] |= filled.to_u16()
             }
             if changed { l.refresh(slot) }
         }

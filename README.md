@@ -15,10 +15,10 @@ All 194 drawings, which make 33 minutes of video, on a Ryzen 9 9955HX:
 
 | | resvg and FFmpeg | Bloodink | |
 |---|---|---|---|
-| Time | 114 s | 3.6 s | 32× |
-| CPU time | 695 s | 3.6 s | 193× |
-| Compared with playing them | 17× faster | 544× faster | |
-| Peak memory, all processes | 903 MB | 5.3 MB | 170× |
+| Time | 114 s | 2.6 s | 44× |
+| CPU time | 695 s | 2.6 s | 267× |
+| Compared with playing them | 17× faster | 753× faster | |
+| Peak memory, all processes | 903 MB | 5.6 MB | 161× |
 | All GIFs | 12.3 MB | 9.5 MB | −23% |
 | All MP4s | 12.7 MB | 9.4 MB | −26% |
 
@@ -40,7 +40,8 @@ frames that hardly have any. So both encoders are part of the program and get th
 
 - **MP4** (`src/video.blood`): tiles are also the blocks of H.264, and all unchanged ones are skipped with a single number.
   The first frame is the finished drawing, for apps that show only one. It is kept as a long-term reference, and a
-  block that the pen is done with is copied from it. Only what is around the tip of the pen takes new bits.
+  block that the pen is done with is copied from it. Only what is around the tip of the pen takes new bits. Those are
+  worked out 16 samples at a time (`src/small.blood`).
 - **GIF** (`src/gif.blood`): only the rectangle around the changes is stored. In it, unchanged pixels can be transparent or
   not, whichever compresses better. The palette is made from the pens' colors instead of being guessed from pixels.
 

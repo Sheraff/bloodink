@@ -196,93 +196,50 @@ priv fn convert(pixels: [u32], mut out: [u8]) {
         out[i] = ((11966 * (c >> 16) + 40254 * (c >> 8 & 0xff) + 4064 * (c & 0xff) + (16 << 16) + 0x8000) >> 16).to_u8()
     }
     for y in 0..8 {
+        // Sums of four pixels, with red and blue in one number.
+        let high = pixels[y * 32..y * 32 + 16]
+        let low = pixels[y * 32 + 16..y * 32 + 32]
+        let (rb, g) = ([0u32; 16], [0u32; 16])
+        for x in 0..16 {
+            rb[x] = (high[x] & 0xff00ff) + (low[x] & 0xff00ff)
+            g[x] = (high[x] >> 8 & 0xff) + (low[x] >> 8 & 0xff)
+        }
+        let (tint, shade) = ([0i32; 8], [0i32; 8])
         for x in 0..8 {
-            let at = y * 32 + x * 2
-            let (a, b, c, d) = (pixels[at], pixels[at + 1], pixels[at + 16], pixels[at + 17])
-            // Two sums of four in one number.
-            let rb = (a & 0xff00ff) + (b & 0xff00ff) + (c & 0xff00ff) + (d & 0xff00ff)
-            let r = (rb >> 16).to_i32()
-            let b4 = (rb & 0xffff).to_i32()
-            let g = ((a >> 8 & 0xff) + (b >> 8 & 0xff) + (c >> 8 & 0xff) + (d >> 8 & 0xff)).to_i32()
-            out[CB + y * 8 + x] = ((-6596 * r - 22189 * g + 28785 * b4 + (128 << 18) + (1 << 17)) >> 18).to_u8()
-            out[CR + y * 8 + x] = ((28785 * r - 26145 * g - 2640 * b4 + (128 << 18) + (1 << 17)) >> 18).to_u8()
+            let both = rb[x * 2] + rb[x * 2 + 1]
+            let red = (both >> 16).to_i32()
+            let blue = (both & 0xffff).to_i32()
+            let green = (g[x * 2] + g[x * 2 + 1]).to_i32()
+            tint[x] = (-6596 * red - 22189 * green + 28785 * blue + (128 << 18) + (1 << 17)) >> 18
+            shade[x] = (28785 * red - 26145 * green - 2640 * blue + (128 << 18) + (1 << 17)) >> 18
+        }
+        for x in 0..8 {
+            out[CB + y * 8 + x] = tint[x].to_u8()
+            out[CR + y * 8 + x] = shade[x].to_u8()
         }
     }
 }
 
 @inline
 @overflow(wrap)
-priv fn clip(v: i32) -> u8 { if v < 0 { 0 } else if v > 255 { 255 } else { v.to_u8() } }
-
-/// The sum of the squared differences of a piece that starts at `at` and has `width` samples in each row of `stride`.
-@overflow(wrap)
-priv fn distance(a: [u8], b: [u8], at: u64, stride: u64, width: u64) -> u32 {
-    let sum = 0u32
-    for y in 0..width {
-        let from = at + y * stride
-        let p = a[from..from + width]
-        let q = b[from..from + width]
-        for x in 0..width {
-            let d = p[x].to_i32() - q[x].to_i32()
-            sum += (d * d).to_u32()
-        }
-    }
-    sum
-}
-
-/// What has to be added to `b` to get `a`, in the 4 by 4 samples at `at`.
-@inline
-@overflow(wrap)
-fn subtract(a: [u8], b: [u8], at: u64, stride: u64, mut out: [i32; 16]) {
-    for y in 0..4 {
-        let from = at + y * stride
-        let p = a[from..from + 4]
-        let q = b[from..from + 4]
-        for x in 0..4 { out[y * 4 + x] = p[x].to_i32() - q[x].to_i32() }
-    }
-}
+fn clip(v: i32) -> u8 { if v < 0 { 0 } else if v > 255 { 255 } else { v.to_u8() } }
 
 /// Where in the lists above a 4 by 4 block of chroma starts, and its rows.
 @inline
-priv fn chroma_corner(plane: u64, part: u64) -> u64 { CB + plane * 64 + part / 2 * 32 + part % 2 * 4 }
+fn chroma_corner(plane: u64, part: u64) -> u64 { CB + plane * 64 + part / 2 * 32 + part % 2 * 4 }
 
-/// Transforms, quantizes, and rebuilds the 4 by 4 block at `at`, as a decoder will: `out` gets what it will show. The
-/// levels go to `levels[to..to + 16]`. With `average`, the lowest frequency is left at zero and returned; `out` is
-/// only right after `rebuild`.
-@overflow(wrap)
-priv fn code_block(source: [u8], guess: [u8], at: u64, stride: u64, q: Quantizer, mut levels: [i32], average: bool) -> i32 {
-    let b = [0i32; 16]
-    subtract(source, guess, at, stride, mut b)
-    forward(mut b)
-    let first = b[0]
-    if average { b[0] = 0 }
-    for i in 0..16 {
-        let place = ZIGZAG[i].to_u64()
-        levels[i] = q.level(b[place], place)
-    }
-    first
+/// Codes the 4 by 4 samples at `at`, with the levels going to `levels[to..to + 16]`. Returns the lowest frequency and
+/// whether there are any levels.
+fn Video.code_part(mut v: Video, at: u64, stride: u64, to: u64, q: Quantizer, average: bool) -> (i32, bool) {
+    let (source, guess) = (load_small(v.source, at, stride), load_small(v.guess, at, stride))
+    code_small_block(source, guess, q, mut v.levels.items.slice_mut(to, to + 16), average)
 }
 
-/// Adds what the levels say to the guess. `average` replaces the lowest frequency, already dequantized.
-@overflow(wrap)
-priv fn rebuild(guess: [u8], at: u64, stride: u64, q: Quantizer, levels: [i32], average: Option<i32>, mut out: [u8]) {
-    let b = [0i32; 16]
-    let any: i32 = 0
-    for i in 0..16 {
-        let place = ZIGZAG[i].to_u64()
-        b[place] = levels[i] * q.multiply[place]
-        any |= levels[i]
-    }
-    if average is .Some(a) {
-        b[0] = a
-        any |= a
-    }
-    if any != 0 { inverse(mut b) }
-    for y in 0..4 {
-        let from = at + y * stride
-        let was = guess[from..from + 4]
-        for x in 0..4 { out[from + x] = clip(was[x].to_i32() + b[y * 4 + x]) }
-    }
+/// Puts the 4 by 4 samples at `at` on the screen, as a decoder will.
+fn Video.show_part(mut v: Video, tile: u64, at: u64, stride: u64, to: u64, q: Quantizer, any: bool, average: i32) {
+    let shown = rebuild_small_block(load_small(v.guess, at, stride), q, v.levels.view_of()[to..to + 16], any, average)
+    let out = v.now.edit(tile)
+    store_small(shown, mut out, at, stride)
 }
 
 /// Says which scale the levels of a block have.
@@ -302,13 +259,13 @@ priv fn any_level(levels: [i32]) -> bool {
 fn Video.code_chroma(mut v: Video, tile: u64, scale: u64) -> u32 {
     let q = v.quantizers[scale]
     let averages = false
-    let details = false
+    let details = [false; 8]
     for plane in 0..2 {
         let d = [0i32; 4]
         for part in 0..4 {
-            let to = CB + plane * 64 + part * 16
-            d[part] = code_block(v.source, v.guess, chroma_corner(plane, part), 8, q, mut v.levels.items.slice_mut(to, to + 16), true)
-            details = details || any_level(v.levels.view_of()[to..to + 16])
+            let (first, any) = v.code_part(chroma_corner(plane, part), 8, CB + plane * 64 + part * 16, q, true)
+            d[part] = first
+            details[plane * 4 + part] = any
         }
         let sums: [i32; 4] = [d[0] + d[1] + d[2] + d[3], d[0] - d[1] + d[2] - d[3], d[0] + d[1] - d[2] - d[3], d[0] - d[1] - d[2] + d[3]]
         for i in 0..4 {
@@ -322,13 +279,11 @@ fn Video.code_chroma(mut v: Video, tile: u64, scale: u64) -> u32 {
         let (a, b, c, d) = (v.levels[at], v.levels[at + 1], v.levels[at + 2], v.levels[at + 3])
         let sums: [i32; 4] = [a + b + c + d, a - b + c - d, a + b - c - d, a - b - c + d]
         for part in 0..4 {
-            let to = CB + plane * 64 + part * 16
             let average = (sums[part] * q.multiply[0]) >> 1
-            let out = v.now.edit(tile)
-            rebuild(v.guess, chroma_corner(plane, part), 8, q, v.levels.view_of()[to..to + 16], .Some(average), mut out)
+            v.show_part(tile, chroma_corner(plane, part), 8, CB + plane * 64 + part * 16, q, details[plane * 4 + part], average)
         }
     }
-    if details { 2 } else if averages { 1 } else { 0 }
+    if (details.any { d => d }) { 2 } else if averages { 1 } else { 0 }
 }
 
 /// How many coefficients the neighbours of a 4 by 4 block have, on average. `from` and `side` say which part of the
@@ -486,15 +441,11 @@ priv fn Video.code_from_references(mut v: Video, tile: u64, skipped: u32) -> boo
     }
     if two {
         let finished = v.finished.view(tile)
+        let same = quarter_distances(v.source, v.guess)
+        let done = quarter_distances(v.source, finished)
         for part in 0..4 {
+            if done[part] + WORTH_ASKING >= same[part] { continue }
             let luma = part / 2 * 128 + part % 2 * 8
-            let same = distance(v.source, v.guess, luma, 16, 8)
-            let done = distance(v.source, finished, luma, 16, 8)
-            for plane in 0..2 {
-                same += distance(v.source, v.guess, chroma_corner(plane, part), 8, 4)
-                done += distance(v.source, finished, chroma_corner(plane, part), 8, 4)
-            }
-            if done + WORTH_ASKING >= same { continue }
             refs[part] = 1
             for y in 0..8 {
                 for x in 0..8 { v.guess[luma + y * 16 + x] = finished[luma + y * 16 + x] }
@@ -511,11 +462,10 @@ priv fn Video.code_from_references(mut v: Video, tile: u64, skipped: u32) -> boo
     for i in 0..16 {
         let part = ORDER[i].to_u64()
         let corner = part / 4 * 64 + part % 4 * 4
-        let levels = v.levels.items.slice_mut(part * 16, part * 16 + 16)
-        code_block(v.source, v.guess, corner, 16, v.quantizers[NEXT], mut levels, false)
-        if any_level(levels) { luma |= 1u32 << (i / 4).to_u32() }
-        let out = v.now.edit(tile)
-        rebuild(v.guess, corner, 16, v.quantizers[NEXT], levels, .None, mut out)
+        let q = v.quantizers[NEXT]
+        let (_, any) = v.code_part(corner, 16, part * 16, q, false)
+        if any { luma |= 1u32 << (i / 4).to_u32() }
+        v.show_part(tile, corner, 16, part * 16, q, any, 0)
     }
     let chroma = v.code_chroma(tile, NEXT)
     let together = refs[0] == refs[1] && refs[0] == refs[2] && refs[0] == refs[3]
