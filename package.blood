@@ -1,0 +1,7 @@
+/// Turns drawings that carry their own timeline into GIF and MP4 animations.
+Package {
+    name: "bloodink"
+    version: "0.1.0"
+    entry: "bloodink.main"
+    toolchain: "0.0.20"
+}

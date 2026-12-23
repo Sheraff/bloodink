@@ -1,0 +1,52 @@
+namespace bloodink
+
+test "bits are packed from the top" {
+    let w = BitWriter.new()
+    w.unsigned(0)
+    w.unsigned(1)
+    w.unsigned(5)
+    w.signed(0)
+    w.signed(2)
+    w.signed(-2)
+    w.finish()
+    // 1 010 00110 1 00100 00101, then the end.
+    let want: Vec<u8> = [0b1010_0011, 0b0100_1000, 0b0101_1000]
+    assert w.bytes.view_of().eq(want)
+}
+
+/// The example that everybody uses, from Richardson's book.
+test "coefficients become the bits they should" {
+    let w = BitWriter.new()
+    let count = w.block([0, 3, 0, 1, -1, -1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0], 0)
+    assert count == 5
+    w.finish()
+    // 0000100 0 1 1 1 0010 111 10 1 101, then the end.
+    let want: Vec<u8> = [0b0000_1000, 0b1110_0101, 0b1110_1101, 0b1000_0000]
+    assert w.bytes.view_of().eq(want)
+}
+
+test "the transform comes back" {
+    let q = Quantizer.new(4, true)
+    let block = [0i32; 16]
+    for i in 0..16 { block[i] = (i * 37 % 101).to_i32() * 5 - 250 }
+    let b = block
+    forward(mut b)
+    for i in 0..16 { b[i] = q.level(b[i], i) * q.multiply[i] }
+    inverse(mut b)
+    for i in 0..16 { assert (b[i] - block[i]).abs() <= 1 }
+}
+
+test "palettes give the busiest pen the most colors" {
+    let head = "<svg viewBox=\"0 0 1080 540\" fill=\"none\" stroke-linecap=\"round\" stroke-linejoin=\"round\">"
+    let drawing = Drawing.parse("$head<path d=\"M10,10L900,400\" data-l=\"971\" stroke=\"#000\" stroke-width=\"7\" data-t=\"0 9\"/><path d=\"M10,300l20,3\" data-l=\"20.2\" stroke=\"#F09B36\" stroke-width=\"7\" data-t=\"9 9\"/></svg>")?
+    let p = Player.new(move drawing)
+    p.finish()
+    let palette = Palette.of(p.drawing, p.canvas)
+    assert palette.colors.len() == 32 && palette.colors[0] == PAPER
+    assert palette.colors.contains(0) && palette.colors.contains(0xf09b36)
+    let grays = 0u64
+    for c in palette.colors { if c >> 16 == c & 0xff && c != PAPER { grays += 1 } }
+    assert grays > 15 && grays < 30
+    assert palette.index(0) == palette.index(0x010101)
+    assert palette.index(PAPER) == 0
+}

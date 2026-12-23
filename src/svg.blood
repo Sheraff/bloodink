@@ -1,0 +1,302 @@
+/// Reads the drawings of whiteboard-comics.
+///
+/// A finished drawing holds a timeline: every stroke has a start and a length in `data-t`. Letters are strokes that
+/// are clipped to the shape of the real letter, defined once and used many times. This is not a general
+/// SVG reader. Anything it does not know is an error, because skipping it would make a wrong picture.
+namespace bloodink
+
+pub struct Unsupported { why: str }
+
+/// A letter's pen stroke, waiting to be placed.
+pub struct Pen {
+    path: Path
+    clip: Option<u64>
+    width: f64
+    /// How long the site says the path is.
+    length: f64
+}
+
+@derive(Copy, Eq)
+pub enum Join { Round, Miter, Bevel }
+
+@derive(Copy)
+pub struct Stroke {
+    /// Which pen, and where to put it.
+    pen: u64
+    place: Transform
+    /// `0xRRGGBB`.
+    color: u32
+    start: u64
+    end: u64
+    round_cap: bool
+    join: Join
+    /// Appears by fading in, filled, instead of being drawn.
+    filled: bool
+}
+
+pub struct Drawing {
+    width: f64
+    height: f64
+    pens: Vec<Pen>
+    clips: Vec<Path>
+    /// In the order they are drawn, one at a time.
+    strokes: Vec<Stroke>
+    /// In milliseconds.
+    duration: u64
+}
+
+@derive(Copy)
+priv struct Span { from: u64, to: u64 }
+
+priv struct Tag {
+    name: Span
+    opens: bool
+    closes: bool
+    names: Vec<Span>
+    values: Vec<Span>
+}
+
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' }
+
+/// Reads the next tag, from `at` on, and returns where it ends. `None` after the last one.
+priv fn read_tag(d: [u8], at: u64, mut tag: Tag) -> Option<u64> fails { Unsupported } {
+    let i = at
+    while i < d.len() && d[i] != '<' { i += 1 }
+    if i >= d.len() { return .None }
+    let cut_off = "the file ends inside a tag"
+    i += 1
+    tag.opens = true
+    tag.closes = false
+    tag.names.clear()
+    tag.values.clear()
+    if i < d.len() && d[i] == '/' {
+        tag.opens = false
+        tag.closes = true
+        i += 1
+    }
+    let from = i
+    while i < d.len() && !is_space(d[i]) && d[i] != '>' && d[i] != '/' { i += 1 }
+    tag.name = Span { from, to: i }
+    loop {
+        while i < d.len() && is_space(d[i]) { i += 1 }
+        if i >= d.len() { fail Unsupported { why: cut_off } }
+        if d[i] == '>' { return .Some(i + 1) }
+        if d[i] == '/' {
+            tag.closes = true
+            i += 1
+            continue
+        }
+        let name = i
+        while i < d.len() && d[i] != '=' && d[i] != '>' { i += 1 }
+        if i + 1 >= d.len() || d[i] == '>' || d[i + 1] != '"' { fail Unsupported { why: "a tag without quotes" } }
+        tag.names.push(Span { from: name, to: i })
+        i += 2
+        let value = i
+        while i < d.len() && d[i] != '"' { i += 1 }
+        if i >= d.len() { fail Unsupported { why: cut_off } }
+        tag.values.push(Span { from: value, to: i })
+        i += 1
+    }
+}
+
+priv fn text_of(d: [u8], s: Span) -> str { std.text.from_utf8_lossy(d[s.from..s.to]) }
+
+priv fn Tag.is(tag: Tag, d: [u8], name: str) -> bool { d[tag.name.from..tag.name.to].eq(name) }
+
+priv fn Tag.find(tag: Tag, d: [u8], name: str) -> Option<Span> {
+    for i in 0..tag.names.len() {
+        let s = tag.names[i]
+        if d[s.from..s.to].eq(name) { return .Some(tag.values[i]) }
+    }
+    .None
+}
+
+priv fn Tag.has(tag: Tag, d: [u8], name: str, value: str) -> bool {
+    let .Some(s) = tag.find(d, name) else { return false }
+    d[s.from..s.to].eq(value)
+}
+
+/// Refuses attributes that are not in `known`, a list with a space around every name.
+priv fn Tag.only(tag: Tag, d: [u8], known: str) fails { Unsupported } {
+    for s in tag.names {
+        let name = text_of(d, s)
+        if !known.contains(" $name ") { fail Unsupported { why: "<${text_of(d, tag.name)} $name>" } }
+    }
+}
+
+/// Fills `out` with numbers. Text with more or fewer of them is refused.
+priv fn read_numbers(d: [u8], s: Span, mut out: [f64]) fails { Unsupported } {
+    let text = d[s.from..s.to]
+    let n = Numbers { at: 0 }
+    try {
+        for i in 0..out.len() { out[i] = n.next(text)? }
+        n.skip(text)
+        if n.at < text.len() { fail BadPath { at: n.at } }
+    } catch {
+        BadPath { .. } => { fail Unsupported { why: "the numbers in \"${text_of(d, s)}\"" } },
+    }
+}
+
+priv fn Tag.number(tag: Tag, d: [u8], name: str, fallback: f64) -> f64 fails { Unsupported } {
+    let .Some(s) = tag.find(d, name) else { return fallback }
+    let out = [0.0f64; 1]
+    read_numbers(d, s, mut out)?
+    out[0]
+}
+
+priv fn Tag.path(tag: Tag, d: [u8]) -> Path fails { Unsupported } {
+    let .Some(s) = tag.find(d, "d") else { fail Unsupported { why: "a path without data" } }
+    Path.parse(d[s.from..s.to]) catch {
+        BadPath { at } => { fail Unsupported { why: "path data at byte ${s.from + at}" } },
+    }
+}
+
+priv fn Tag.color(tag: Tag, d: [u8], name: str) -> u32 fails { Unsupported } {
+    let .Some(s) = tag.find(d, name) else { fail Unsupported { why: "a stroke without a $name" } }
+    let bad = "the color ${text_of(d, s)}"
+    let digits = s.to - s.from
+    if (digits != 7 && digits != 4) || d[s.from] != '#' { fail Unsupported { why: bad } }
+    let color = 0u32
+    for i in s.from + 1..s.to {
+        let c = d[i]
+        let v = if c >= '0' && c <= '9' {
+            c - '0'
+        } else if c >= 'a' && c <= 'f' {
+            c - 'a' + 10
+        } else if c >= 'A' && c <= 'F' {
+            c - 'A' + 10
+        } else {
+            fail Unsupported { why: bad }
+        }
+        color = color << 4 | v.to_u32()
+        if digits == 4 { color = color << 4 | v.to_u32() }
+    }
+    color
+}
+
+priv fn Tag.place(tag: Tag, d: [u8]) -> Transform fails { Unsupported } {
+    let place = Transform { x: tag.number(d, "x", 0.0)?, y: tag.number(d, "y", 0.0)? }
+    let .Some(s) = tag.find(d, "transform") else { return place }
+    let why = "the transform ${text_of(d, s)}"
+    if !d[s.from..s.to].starts_with("matrix(") || d[s.to - 1] != ')' { fail Unsupported { why } }
+    let m = [0.0f64; 6]
+    read_numbers(d, Span { from: s.from + 7, to: s.to - 1 }, mut m)?
+    // The rest has four decimals.
+    if (m[0] - m[3]).abs() > 0.001 || (m[1] + m[2]).abs() > 0.001 { fail Unsupported { why } }
+    Transform { a: m[0], b: m[1], x: m[4], y: m[5] }.after(place)
+}
+
+priv const ON_STROKES: str = " d href x y transform pathLength data-l data-t data-fill fill stroke stroke-width stroke-linecap stroke-linejoin "
+
+pub fn Drawing.parse(d: [u8]) -> Drawing fails { Unsupported } {
+    let drawing = Drawing { width: 0.0, height: 0.0, pens: [], clips: [], strokes: [], duration: 0 }
+    let clip_names: Map<str, u64> = Map.new()
+    let pen_names: Map<str, u64> = Map.new()
+    let clip_name = ""
+    let in_defs = false
+    let tag = Tag { name: Span { from: 0, to: 0 }, opens: true, closes: false, names: [], values: [] }
+    let at = 0u64
+    while read_tag(d, at, mut tag)? is .Some(end) {
+        at = end
+        if !tag.opens {
+            if tag.is(d, "defs") { in_defs = false }
+            continue
+        }
+        if tag.is(d, "svg") {
+            tag.only(d, " xmlns viewBox width height fill stroke-linecap stroke-linejoin ")?
+            if !tag.has(d, "fill", "none") || !tag.has(d, "stroke-linecap", "round") || !tag.has(d, "stroke-linejoin", "round") {
+                fail Unsupported { why: "a drawing whose lines are not round" }
+            }
+            let .Some(s) = tag.find(d, "viewBox") else { fail Unsupported { why: "a drawing without a viewBox" } }
+            let box = [0.0f64; 4]
+            read_numbers(d, s, mut box)?
+            if box[0] != 0.0 || box[1] != 0.0 || box[2] <= 0.0 || box[3] <= 0.0 { fail Unsupported { why: "the viewBox" } }
+            drawing.width = box[2]
+            drawing.height = box[3]
+        } else if tag.is(d, "defs") {
+            in_defs = true
+        } else if tag.is(d, "clipPath") && in_defs {
+            tag.only(d, " id ")?
+            let .Some(s) = tag.find(d, "id") else { fail Unsupported { why: "a mask without a name" } }
+            clip_name = text_of(d, s)
+        } else if tag.is(d, "path") && in_defs && !clip_name.is_empty() {
+            tag.only(d, " d ")?
+            clip_names.insert(move clip_name, drawing.clips.len())
+            clip_name = ""
+            drawing.clips.push(tag.path(d)?)
+        } else if tag.is(d, "path") && in_defs {
+            tag.only(d, " id clip-path stroke-width pathLength data-l d ")?
+            let .Some(s) = tag.find(d, "id") else { fail Unsupported { why: "a letter without a name" } }
+            pen_names.insert(text_of(d, s), drawing.pens.len())
+            let clip: Option<u64> = .None
+            if tag.find(d, "clip-path") is .Some(c) {
+                let reference = text_of(d, c)
+                if !reference.starts_with("url(#") || !reference.ends_with(")") { fail Unsupported { why: "the mask $reference" } }
+                clip = clip_names.lookup(reference[5..reference.len() - 1].clone())
+                if clip is .None { fail Unsupported { why: "the missing mask $reference" } }
+            }
+            drawing.pens.push(Pen {
+                path: tag.path(d)?, clip, width: tag.number(d, "stroke-width", 1.0)?, length: tag.number(d, "data-l", -1.0)?
+            })
+        } else if tag.is(d, "g") && tag.has(d, "class", "text") {
+            // Transparent, for people who select it. The font's own letters are never seen.
+            let rest = std.bytes.find(d, at, d.len(), "</g>")
+            if rest >= d.len() { fail Unsupported { why: "text without an end" } }
+            at = rest
+        } else if tag.is(d, "path") && tag.has(d, "class", "eraser") {
+            continue
+        } else if (tag.is(d, "path") || tag.is(d, "use")) && !in_defs {
+            tag.only(d, ON_STROKES)?
+            let pen = drawing.pens.len()
+            let filled = tag.find(d, "data-fill").is_some()
+            if tag.is(d, "use") {
+                let .Some(s) = tag.find(d, "href") else { fail Unsupported { why: "a letter without a reference" } }
+                let name = text_of(d, s)
+                let known = if name.starts_with("#") { pen_names.lookup(name[1..].clone()) } else { Option<u64>.None }
+                let .Some(found) = known else { fail Unsupported { why: "the missing letter $name" } }
+                pen = found
+                if filled { fail Unsupported { why: "a filled letter" } }
+            } else {
+                drawing.pens.push(Pen {
+                    path: tag.path(d)?, clip: .None, width: tag.number(d, "stroke-width", 1.0)?, length: tag.number(d, "data-l", -1.0)?
+                })
+            }
+            let color = tag.color(d, "stroke")?
+            if filled {
+                if tag.color(d, "fill")? != color { fail Unsupported { why: "a shape filled in another color" } }
+            } else if tag.find(d, "fill").is_some() {
+                fail Unsupported { why: "a filled stroke" }
+            }
+            let time = [0.0f64; 2]
+            if tag.find(d, "data-t") is .Some(s) {
+                read_numbers(d, s, mut time)?
+                if !filled && drawing.pens[pen].length < 0.0 { fail Unsupported { why: "a stroke without a length" } }
+            }
+            if time[0] < 0.0 || time[1] < 0.0 { fail Unsupported { why: "a stroke from before the start" } }
+            let start = time[0].to_u64()
+            let stroke = Stroke {
+                pen, place: tag.place(d)?, color, start, end: start + time[1].to_u64(), filled
+                round_cap: !tag.has(d, "stroke-linecap", "butt")
+                join: if tag.has(d, "stroke-linejoin", "miter") {
+                    Join.Miter
+                } else if tag.has(d, "stroke-linejoin", "bevel") {
+                    Join.Bevel
+                } else {
+                    Join.Round
+                }
+            }
+            if tag.has(d, "stroke-linecap", "square") { fail Unsupported { why: "a square pen" } }
+            // Times are rounded, so a stroke can start a moment before the last one ends. Any more needs two pens.
+            if drawing.strokes.len() > 0 {
+                let last = drawing.strokes[drawing.strokes.len() - 1]
+                if start < last.start || start + 2 < last.end { fail Unsupported { why: "strokes drawn at the same time" } }
+            }
+            drawing.duration = std.num.max(drawing.duration, stroke.end)
+            drawing.strokes.push(stroke)
+        } else {
+            fail Unsupported { why: "<${text_of(d, tag.name)}>" }
+        }
+    }
+    if drawing.width == 0.0 { fail Unsupported { why: "a file that is not a drawing" } }
+    drawing
+}

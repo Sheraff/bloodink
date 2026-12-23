@@ -1,0 +1,117 @@
+/// The 4 by 4 transform of H.264 (clause 8.5) and its quantizer.
+namespace bloodink
+
+/// Coefficients at even places, at odd places, and in between.
+priv const DIVIDE: [i32; 18] = [
+    13107, 5243, 8066, 11916, 4660, 7490, 10082, 4194, 6554, 9362, 3647, 5825, 8192, 3355, 5243, 7282, 2893, 4559,
+]
+priv const MULTIPLY: [i32; 18] = [10, 16, 13, 11, 18, 14, 13, 20, 16, 14, 23, 18, 16, 25, 20, 18, 29, 23]
+priv const PLACE: [u8; 16] = [0, 2, 0, 2, 2, 1, 2, 1, 0, 2, 0, 2, 2, 1, 2, 1]
+
+/// One quantizer: larger is smaller and worse.
+@derive(Copy)
+pub struct Quantizer {
+    divide: [i32; 16]
+    multiply: [i32; 16]
+    /// Bits to drop after dividing.
+    shift: i32
+    /// What rounds a coefficient. Below one half, as a coefficient that is just worth keeping is not worth its bits.
+    round: i32
+}
+
+pub fn Quantizer.new(qp: u64, intra: bool) -> Quantizer {
+    let q = Quantizer { divide: [0; 16], multiply: [0; 16], shift: 15 + (qp / 6).to_i32(), round: 0 }
+    for i in 0..16 {
+        q.divide[i] = DIVIDE[qp % 6 * 3 + PLACE[i].to_u64()]
+        q.multiply[i] = MULTIPLY[qp % 6 * 3 + PLACE[i].to_u64()] << (qp / 6).to_i32()
+    }
+    q.round = (1i32 << q.shift) / (if intra { 3 } else { 6 })
+    q
+}
+
+@inline
+@overflow(wrap)
+fn Quantizer.level(q: Quantizer, value: i32, place: u64) -> i32 {
+    let size = (value.abs() * q.divide[place] + q.round) >> q.shift
+    if value < 0 { -size } else { size }
+}
+
+/// For the averages of averages, which are twice as large.
+@inline
+@overflow(wrap)
+fn Quantizer.level_of_average(q: Quantizer, value: i32) -> i32 {
+    let size = (value.abs() * q.divide[0] + 2 * q.round) >> (q.shift + 1)
+    if value < 0 { -size } else { size }
+}
+
+/// Differences in, frequencies out.
+@overflow(wrap)
+pub fn forward(mut b: [i32]) {
+    for i in 0..4 {
+        let (p, q, r, s) = (b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3])
+        let (a, d, c, e) = (p + s, p - s, q + r, q - r)
+        b[i * 4] = a + c
+        b[i * 4 + 1] = 2 * d + e
+        b[i * 4 + 2] = a - c
+        b[i * 4 + 3] = d - 2 * e
+    }
+    for i in 0..4 {
+        let (p, q, r, s) = (b[i], b[i + 4], b[i + 8], b[i + 12])
+        let (a, d, c, e) = (p + s, p - s, q + r, q - r)
+        b[i] = a + c
+        b[i + 4] = 2 * d + e
+        b[i + 8] = a - c
+        b[i + 12] = d - 2 * e
+    }
+}
+
+/// Dequantized frequencies in, differences out.
+@overflow(wrap)
+pub fn inverse(mut b: [i32]) {
+    for i in 0..4 {
+        let (p, q, r, s) = (b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3])
+        let (a, c, d, e) = (p + r, p - r, (q >> 1) - s, q + (s >> 1))
+        b[i * 4] = a + e
+        b[i * 4 + 1] = c + d
+        b[i * 4 + 2] = c - d
+        b[i * 4 + 3] = a - e
+    }
+    for i in 0..4 {
+        let (p, q, r, s) = (b[i], b[i + 4], b[i + 8], b[i + 12])
+        let (a, c, d, e) = (p + r, p - r, (q >> 1) - s, q + (s >> 1))
+        b[i] = (a + e + 32) >> 6
+        b[i + 4] = (c + d + 32) >> 6
+        b[i + 8] = (c - d + 32) >> 6
+        b[i + 12] = (a - e + 32) >> 6
+    }
+}
+
+/// The Hadamard transform, which is its own inverse but for a factor of 16.
+@overflow(wrap)
+pub fn hadamard(mut b: [i32]) {
+    for i in 0..4 {
+        let (p, q, r, s) = (b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3])
+        let (a, c, d, e) = (p + q, r + s, p - q, r - s)
+        b[i * 4] = a + c
+        b[i * 4 + 1] = a - c
+        b[i * 4 + 2] = d - e
+        b[i * 4 + 3] = d + e
+    }
+    for i in 0..4 {
+        let (p, q, r, s) = (b[i], b[i + 4], b[i + 8], b[i + 12])
+        let (a, c, d, e) = (p + q, r + s, p - q, r - s)
+        b[i] = a + c
+        b[i + 4] = a - c
+        b[i + 8] = d - e
+        b[i + 12] = d + e
+    }
+}
+
+/// How many bits a difference is likely to need: the sum of its frequencies.
+@overflow(wrap)
+pub fn effort(mut b: [i32]) -> i32 {
+    hadamard(mut b)
+    let sum: i32 = 0
+    for i in 0..16 { sum += b[i].abs() }
+    sum / 2
+}

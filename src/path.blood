@@ -1,0 +1,294 @@
+/// SVG path data, and the same path as short lines on the canvas.
+namespace bloodink
+
+@derive(Copy, Eq)
+pub struct Point { pub x: f64, pub y: f64 }
+
+/// A similarity: every transform in a drawing keeps circles round, so that pens stay round too.
+@derive(Copy)
+pub struct Transform { a: f64 = 1.0, b: f64 = 0.0, x: f64 = 0.0, y: f64 = 0.0 }
+
+pub fn Transform.apply(t: Transform, p: Point) -> Point {
+    Point { x: t.a * p.x - t.b * p.y + t.x, y: t.b * p.x + t.a * p.y + t.y }
+}
+
+/// First `inner`, then `t`.
+pub fn Transform.after(t: Transform, inner: Transform) -> Transform {
+    let origin = t.apply(Point { x: inner.x, y: inner.y })
+    Transform { a: t.a * inner.a - t.b * inner.b, b: t.b * inner.a + t.a * inner.b, x: origin.x, y: origin.y }
+}
+
+pub fn Transform.scale(t: Transform) -> f64 { (t.a * t.a + t.b * t.b).sqrt() }
+
+@derive(Copy, Eq)
+pub enum Step { Move, Line, Cubic, Close }
+
+/// Absolute path commands. A `Move` and a `Line` own one point, a `Cubic` three, a `Close` none.
+pub struct Path {
+    steps: Vec<Step>
+    points: Vec<Point>
+}
+
+@derive(Copy)
+pub struct BadPath { at: u64 }
+
+/// Reads numbers and command letters out of path data, where separators are optional.
+@derive(Copy)
+pub struct Numbers { at: u64 }
+
+fn Numbers.skip(mut n: Numbers, d: [u8]) {
+    while n.at < d.len() && (d[n.at] == ' ' || d[n.at] == ',' || d[n.at] == '\n' || d[n.at] == '\t' || d[n.at] == '\r') { n.at += 1 }
+}
+
+priv const POWERS: [f64; 16] = [
+    1.0, 1.0e1, 1.0e2, 1.0e3, 1.0e4, 1.0e5, 1.0e6, 1.0e7, 1.0e8, 1.0e9, 1.0e10, 1.0e11, 1.0e12, 1.0e13, 1.0e14, 1.0e15,
+]
+
+fn Numbers.next(mut n: Numbers, d: [u8]) -> f64 fails { BadPath } {
+    n.skip(d)
+    let start = n.at
+    let negative = false
+    if n.at < d.len() && (d[n.at] == '-' || d[n.at] == '+') {
+        negative = d[n.at] == '-'
+        n.at += 1
+    }
+    let digits = 0u64
+    let any = false
+    let seen_point = false
+    let decimals = 0u64
+    while n.at < d.len() {
+        let c = d[n.at]
+        if c >= '0' && c <= '9' {
+            any = true
+            // Digits past the 15th cannot move a pixel.
+            if digits < 100_000_000_000_000 {
+                digits = digits * 10 + (c - '0').to_u64()
+                if seen_point { decimals += 1 }
+            } else if !seen_point {
+                fail BadPath { at: start }
+            }
+        } else if c == '.' && !seen_point {
+            seen_point = true
+        } else {
+            break
+        }
+        n.at += 1
+    }
+    if !any || (n.at < d.len() && (d[n.at] == 'e' || d[n.at] == 'E')) { fail BadPath { at: start } }
+    let value = digits.to_f64() / POWERS[decimals]
+    if negative { -value } else { value }
+}
+
+priv fn Numbers.point(mut n: Numbers, d: [u8], from: Point) -> Point fails { BadPath } {
+    let x = n.next(d)?
+    let y = n.next(d)?
+    Point { x: from.x + x, y: from.y + y }
+}
+
+priv fn mix(a: Point, b: Point, t: f64) -> Point { Point { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t } }
+
+pub fn Path.parse(d: [u8]) -> Path fails { BadPath } {
+    let path = Path { steps: [], points: [] }
+    let n = Numbers { at: 0 }
+    let zero = Point { x: 0.0, y: 0.0 }
+    let pen = zero
+    let start = zero
+    // The last control point, for the smooth commands, and what kind of curve it belonged to.
+    let control = zero
+    let curve: u8 = 0
+    let command: u8 = 0
+    loop {
+        n.skip(d)
+        if n.at >= d.len() { break }
+        let c = d[n.at]
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+            command = c
+            n.at += 1
+        } else if command == 'M' {
+            command = 'L'
+        } else if command == 'm' {
+            command = 'l'
+        } else if command == 0 || command == 'z' || command == 'Z' {
+            fail BadPath { at: n.at }
+        }
+        if path.steps.is_empty() && command != 'M' && command != 'm' { fail BadPath { at: n.at } }
+        let relative = command >= 'a'
+        let from = if relative { pen } else { zero }
+        let kind = if relative { command - 32 } else { command }
+        // After a closed shape, drawing goes on from where it started, as a new one.
+        if kind != 'M' && kind != 'Z' && path.steps[path.steps.len() - 1] == Step.Close {
+            path.steps.push(.Move)
+            path.points.push(start)
+        }
+        let next_curve: u8 = 0
+        match kind {
+            'M' => {
+                pen = n.point(d, from)?
+                start = pen
+                path.steps.push(.Move)
+                path.points.push(pen)
+            },
+            'L' | 'H' | 'V' => {
+                if kind == 'L' {
+                    pen = n.point(d, from)?
+                } else if kind == 'H' {
+                    pen.x = from.x + n.next(d)?
+                } else {
+                    pen.y = from.y + n.next(d)?
+                }
+                path.steps.push(.Line)
+                path.points.push(pen)
+            },
+            'C' | 'S' => {
+                let a = if kind == 'C' {
+                    n.point(d, from)?
+                } else if curve == 'C' {
+                    mix(control, pen, 2.0)
+                } else {
+                    pen
+                }
+                control = n.point(d, from)?
+                pen = n.point(d, from)?
+                path.steps.push(.Cubic)
+                path.points.push(a)
+                path.points.push(control)
+                path.points.push(pen)
+                next_curve = 'C'
+            },
+            'Q' | 'T' => {
+                let before = pen
+                control = if kind == 'Q' {
+                    n.point(d, from)?
+                } else if curve == 'Q' {
+                    mix(control, pen, 2.0)
+                } else {
+                    pen
+                }
+                pen = n.point(d, from)?
+                path.steps.push(.Cubic)
+                path.points.push(mix(before, control, 2.0 / 3.0))
+                path.points.push(mix(pen, control, 2.0 / 3.0))
+                path.points.push(pen)
+                next_curve = 'Q'
+            },
+            'Z' => {
+                pen = start
+                path.steps.push(.Close)
+            },
+            _ => { fail BadPath { at: n.at } },
+        }
+        curve = next_curve
+    }
+    path
+}
+
+/// How far, in pixels, the lines may stray from the curve.
+pub const TOLERANCE: f64 = 0.05
+/// The same for a wide pen with a flat end, which shows the slightest turn of the last line.
+pub const FLAT_TOLERANCE: f64 = 0.0003
+
+/// A path as lines on the canvas, with how far along the pen is at every point.
+pub struct Trail {
+    xs: Vec<f32>
+    ys: Vec<f32>
+    /// The length of the line from the start of the shape to each point.
+    lengths: Vec<f64>
+    /// Whether the outline can have a corner at a point: where two pieces of the path meet.
+    corners: Vec<bool>
+    /// Where each shape starts, and one past the last point.
+    starts: Vec<u64>
+    closed: Vec<bool>
+    /// Whether anything follows the first point. If not, not even the pen's round end shows.
+    drawn: Vec<bool>
+}
+
+pub fn Trail.new() -> Trail { Trail { xs: [], ys: [], lengths: [], corners: [], starts: [], closed: [], drawn: [] } }
+
+pub fn Trail.clear(mut t: Trail) {
+    t.xs.clear()
+    t.ys.clear()
+    t.lengths.clear()
+    t.corners.clear()
+    t.starts.clear()
+    t.closed.clear()
+    t.drawn.clear()
+}
+
+priv fn Trail.add(mut t: Trail, p: Point, corner: bool) {
+    let x = p.x.to_f32()
+    let y = p.y.to_f32()
+    let last = t.xs.len()
+    let length = 0.0f64
+    if t.starts[t.starts.len() - 1] < last {
+        let dx = (x - t.xs[last - 1]).to_f64()
+        let dy = (y - t.ys[last - 1]).to_f64()
+        if dx == 0.0 && dy == 0.0 {
+            if corner { t.corners[last - 1] = true }
+            return
+        }
+        length = t.lengths[last - 1] + (dx * dx + dy * dy).sqrt()
+    }
+    t.xs.push(x)
+    t.ys.push(y)
+    t.lengths.push(length)
+    t.corners.push(corner)
+}
+
+/// Replaces the trail by `path`, placed on the canvas by `place`.
+pub fn Trail.follow(mut t: Trail, path: Path, place: Transform, tolerance: f64 = TOLERANCE) {
+    t.clear()
+    let at = 0u64
+    let pen = Point { x: 0.0, y: 0.0 }
+    let start = pen
+    for step in path.steps {
+        if step != Step.Move { t.drawn[t.drawn.len() - 1] = true }
+        match step {
+            .Move => {
+                pen = place.apply(path.points[at])
+                start = pen
+                at += 1
+                t.starts.push(t.xs.len())
+                t.closed.push(false)
+                t.drawn.push(false)
+                t.add(pen, true)
+            },
+            .Line => {
+                pen = place.apply(path.points[at])
+                at += 1
+                t.add(pen, true)
+            },
+            .Cubic => {
+                let a = place.apply(path.points[at])
+                let b = place.apply(path.points[at + 1])
+                let end = place.apply(path.points[at + 2])
+                at += 3
+                // Wang's formula: how many equal steps keep the lines within the tolerance.
+                let bend = std.num.max(second_difference(pen, a, b), second_difference(a, b, end))
+                let count = std.num.max((bend * 0.75 / tolerance).sqrt().ceil().to_u64(), 1)
+                for i in 1..count {
+                    let s = i.to_f64() / count.to_f64()
+                    let r = 1.0 - s
+                    let (wa, wb, wc, wd) = (r * r * r, 3.0 * r * r * s, 3.0 * r * s * s, s * s * s)
+                    t.add(Point {
+                        x: wa * pen.x + wb * a.x + wc * b.x + wd * end.x
+                        y: wa * pen.y + wb * a.y + wc * b.y + wd * end.y
+                    }, false)
+                }
+                pen = end
+                t.add(pen, true)
+            },
+            .Close => {
+                pen = start
+                t.add(pen, true)
+                t.closed[t.closed.len() - 1] = true
+            },
+        }
+    }
+    t.starts.push(t.xs.len())
+}
+
+priv fn second_difference(a: Point, b: Point, c: Point) -> f64 {
+    let x = a.x - 2.0 * b.x + c.x
+    let y = a.y - 2.0 * b.y + c.y
+    (x * x + y * y).sqrt()
+}

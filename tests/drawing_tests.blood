@@ -1,0 +1,235 @@
+namespace bloodink
+
+priv const HEAD: str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1080 540\" width=\"1080\" height=\"540\" fill=\"none\" stroke-linecap=\"round\" stroke-linejoin=\"round\">"
+
+/// A drawing in which one unit is one pixel, and the origin is at (60, 45).
+priv fn drawing_of(body: str) -> Drawing fails { Unsupported } { Drawing.parse("$HEAD<defs></defs>\n$body</svg>")? }
+
+priv fn refusal(body: str) -> str {
+    try {
+        let _ = drawing_of(body)?
+        "accepted"
+    } catch {
+        Unsupported { why } => why,
+    }
+}
+
+priv fn pixel(p: Player, x: u64, y: u64) -> u32 {
+    p.canvas.pixels[(y / 16 * COLUMNS + x / 16) * TILE_PIXELS + y % 16 * 16 + x % 16]
+}
+
+/// How dark the canvas is, in fully black pixels.
+priv fn ink_of(p: Player) -> f64 {
+    let sum = 0u64
+    for c in p.canvas.pixels { sum += (255 - (c & 0xff)).to_u64() }
+    sum.to_f64() / 255.0
+}
+
+priv fn close(a: f64, b: f64, by: f64) -> bool { (a - b).abs() <= by }
+
+test "numbers need no separators" {
+    let path = Path.parse("M1.5.5-2-.25L10,20l-1-1h5v-5H0V0z")?
+    let want: Vec<Point> = [
+        Point { x: 1.5, y: 0.5 }, Point { x: -2.0, y: -0.25 }, Point { x: 10.0, y: 20.0 }, Point { x: 9.0, y: 19.0 }
+        Point { x: 14.0, y: 19.0 }, Point { x: 14.0, y: 14.0 }, Point { x: 0.0, y: 14.0 }, Point { x: 0.0, y: 0.0 }
+    ]
+    assert path.points == want
+    assert path.steps[path.steps.len() - 1] == Step.Close
+}
+
+test "smooth curves mirror the last control point" {
+    let path = Path.parse("M0,0C0,10,10,10,10,0s10,-10,10,0S30,5,30,0")?
+    assert path.points[4] == Point { x: 10.0, y: -10.0 }
+    assert path.points[7] == Point { x: 20.0, y: 10.0 }
+    // After anything but a curve there is nothing to mirror.
+    assert Path.parse("M5,5s1,1,2,2")?.points[1] == Point { x: 5.0, y: 5.0 }
+}
+
+test "broken path data is refused" {
+    for d in ["L1,1", "M1", "M1,1X", "M1,1L", "M1,1z2,2", "M1e5,1", "5", "M1,1A1,1,0,0,0,2,2"] {
+        let result = try Path.parse(d)
+        assert result.is_err()
+    }
+}
+
+test "curves have the length they should" {
+    let trail = Trail.new()
+    // A quarter of a circle with radius 100, as good as a cubic gets.
+    trail.follow(Path.parse("M100,0C100,55.2285,55.2285,100,0,100")?, Transform {})
+    assert close(trail.lengths[trail.lengths.len() - 1], 157.08, 0.05)
+    trail.follow(Path.parse("M0,0L30,40")?, Transform { a: 0.0, b: 2.0, x: 7.0, y: 0.0 })
+    assert trail.lengths == [0.0, 100.0]
+    assert trail.xs[1] == -73.0 && trail.ys[1] == 60.0
+}
+
+test "covers have the exact area" {
+    let trail = Trail.new()
+    let cover = Cover.new()
+    // A tilted square, with a square hole that goes the other way around.
+    trail.follow(Path.parse("M10.3,2.1L20.7,8.4L14.4,18.8L4,12.5zM11,9v2h2v-2z")?, Transform {})
+    cover.fill(trail)
+    let sum = 0u64
+    for a in cover.alpha { sum += a.to_u64() }
+    // Each pixel is rounded to one of 256 steps.
+    assert close(sum.to_f64() / 255.0, 10.4 * 10.4 + 6.3 * 6.3 - 4.0, 0.2)
+}
+
+test "covers may lie outside the canvas" {
+    let trail = Trail.new()
+    let cover = Cover.new()
+    trail.follow(Path.parse("M-9000,-9000L9000,-8999L9000,-8000L-9000,-8000z")?, Transform {})
+    cover.fill(trail)
+    trail.follow(Path.parse("M5,5L5,5")?, Transform {})
+    cover.fill(trail)
+    trail.follow(Path.parse("M-10,-20.5h4v3h-4z")?, Transform {})
+    cover.fill(trail)
+    assert cover.left == -10 && cover.top == -21
+}
+
+test "a stroke has the area of a line with round ends" {
+    let p = Player.new(drawing_of("<path d=\"M100,100L400,333\" data-l=\"379.9\" stroke=\"#000\" stroke-width=\"8\" data-t=\"0 100\"/>")?)
+    p.finish()
+    let length = (300.0f64 * 300.0 + 233.0 * 233.0).sqrt()
+    assert close(ink_of(p), length * 8.0 + 16.0 * std.f64.PI, 4.0)
+    assert pixel(p, 160, 145) == 0
+    assert pixel(p, 160, 165) == PAPER
+}
+
+test "flat ends stop at the last point" {
+    let p = Player.new(drawing_of("<path d=\"M100,100L200,100\" data-l=\"100\" stroke=\"#000\" stroke-width=\"10\" stroke-linecap=\"butt\" data-t=\"0 100\"/>")?)
+    p.finish()
+    assert close(ink_of(p), 1000.0, 0.01)
+    // The ends of a wide pen are flat after a bend, too.
+    p = Player.new(drawing_of("<path d=\"M100,100c0,100,50,150,100,150\" data-l=\"181\" stroke=\"#000\" stroke-width=\"60\" stroke-linecap=\"butt\" data-t=\"0 100\"/>")?)
+    p.finish()
+    assert pixel(p, 262, 295) == PAPER
+    assert pixel(p, 258, 295) == 0
+}
+
+test "corners are as sharp as asked for" {
+    let areas: Vec<f64> = []
+    for join in ["round", "miter", "bevel"] {
+        let p = Player.new(drawing_of("<path d=\"M100,100L200,100L200,200\" data-l=\"200\" stroke=\"#000\" stroke-width=\"20\" stroke-linecap=\"butt\" stroke-linejoin=\"$join\" data-t=\"0 100\"/>")?)
+        p.finish()
+        areas.push(ink_of(p))
+    }
+    // Two lines share a quarter of a square, and the corner adds its own shape.
+    assert close(areas[0], 3900.0 + 25.0 * std.f64.PI, 1.0)
+    assert close(areas[1], 3900.0 + 100.0, 1.0)
+    assert close(areas[2], 3900.0 + 50.0, 1.0)
+}
+
+test "a pen that never moves leaves no ink" {
+    let p = Player.new(drawing_of("<path d=\"M100,100\" data-l=\"0\" stroke=\"#000\" stroke-width=\"8\" data-t=\"0 1\"/>")?)
+    p.finish()
+    assert ink_of(p) == 0.0
+}
+
+test "the pen slows down towards the end" {
+    let p = Player.new(drawing_of("<path d=\"M100,100L500,100\" data-l=\"400\" stroke=\"#000\" stroke-width=\"8\" data-t=\"100 100\"/>")?)
+    p.seek(99)
+    assert ink_of(p) == 0.0 && p.dirty.is_empty()
+    p.seek(150)
+    // Half the time is three quarters of the way.
+    assert close(ink_of(p), 300.0 * 8.0 + 16.0 * std.f64.PI, 1.0)
+    p.seek(200)
+    assert close(ink_of(p), 400.0 * 8.0 + 16.0 * std.f64.PI, 1.0)
+    p.seek(300)
+    assert p.dirty.is_empty()
+}
+
+test "letters stay inside their masks" {
+    let p = Player.new(Drawing.parse("$HEAD<defs><clipPath id=\"c\"><path d=\"M0,0h10v20h-10z\"/></clipPath><path id=\"p\" clip-path=\"url(#c)\" stroke-width=\"30\" pathLength=\"1\" data-l=\"40\" d=\"M5,-10v40\"/></defs>\n<use href=\"#p\" stroke=\"#ff0000\" x=\"100\" y=\"100\" data-t=\"0 10\"/><use href=\"#p\" stroke=\"#0000ff\" transform=\"matrix(0 2 -2 0 300 100)\" data-t=\"10 10\"/></svg>")?)
+    p.finish()
+    assert pixel(p, 160, 145) == 0xff0000 && pixel(p, 169, 164) == 0xff0000
+    assert pixel(p, 159, 145) == PAPER && pixel(p, 170, 150) == PAPER && pixel(p, 165, 165) == PAPER
+    // Turned to the left and twice as large.
+    assert pixel(p, 359, 145) == 0x0000ff && pixel(p, 320, 164) == 0x0000ff
+    assert pixel(p, 319, 150) == PAPER && pixel(p, 340, 165) == PAPER
+}
+
+test "nothing is drawn on the margin" {
+    let p = Player.new(drawing_of("<path d=\"M-50,-50L1200,700\" data-l=\"1457.7\" stroke=\"#000\" stroke-width=\"80\" data-t=\"0 100\"/>")?)
+    p.finish()
+    for y in 0..HEIGHT {
+        for x in 0..WIDTH {
+            if x < 60 || x >= 1140 || y < 45 || y >= 585 { assert pixel(p, x, y) == PAPER }
+        }
+    }
+    assert pixel(p, 60, 45) == 0
+}
+
+test "filled shapes fade in" {
+    let p = Player.new(drawing_of("<path d=\"M100,100h100v100h-100z\" stroke=\"#000000\" fill=\"#000000\" stroke-width=\"2\" data-t=\"0 100\" data-fill=\"\"/>")?)
+    p.seek(50)
+    assert pixel(p, 210, 195) == 0x404040
+    p.seek(100)
+    assert pixel(p, 210, 195) == 0
+    assert close(ink_of(p), 102.0 * 102.0, 1.0)
+}
+
+/// Drawings are the same whether they are drawn in one go or bit by bit. Lines cross themselves, turn back, and have every
+/// kind of end and corner.
+test "how often one looks makes no difference" {
+    let dice = Dice { state: 1 }
+    for _ in 0..60 { check_steps(mut dice)? }
+}
+
+@derive(Copy)
+priv struct Dice { state: u64 }
+
+priv fn Dice.pick(mut d: Dice, below: u64) -> u64 {
+    d.state = d.state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
+    (d.state >> 33) % below
+}
+
+priv fn check_steps(mut random: Dice) fails { Unsupported, BadPath } {
+    let body = ""
+    let start = 0u64
+    for _ in 0..3 {
+        let d = "M${random.pick(1000)},${random.pick(500)}"
+        for _ in 0..1 + random.pick(4) {
+            if random.pick(2) == 0 {
+                d.push("L${random.pick(1000)},${random.pick(500)}")
+            } else {
+                d.push("c${random.pick(99)},${random.pick(99)},-${random.pick(99)},${random.pick(99)},${random.pick(99)},-${random.pick(99)}")
+            }
+        }
+        let trail = Trail.new()
+        trail.follow(Path.parse(d)?, Transform {})
+        let length = trail.lengths[trail.lengths.len() - 1].to_u64() + 1
+        let cap: str = ["round", "butt"][random.pick(2)].clone()
+        let join: str = ["round", "miter", "bevel"][random.pick(3)].clone()
+        let color: str = ["#000", "#AD123C", "#0071B5"][random.pick(3)].clone()
+        body.push("<path d=\"$d\" data-l=\"$length\" stroke=\"$color\" stroke-width=\"${2 + random.pick(40)}\" stroke-linecap=\"$cap\" stroke-linejoin=\"$join\" data-t=\"$start 300\"/>")
+        start += 300
+    }
+    let whole = Player.new(drawing_of(body)?)
+    whole.finish()
+    let steps = Player.new(drawing_of(body)?)
+    let now = 0u64
+    while now < start {
+        steps.seek(now)
+        now += 1 + random.pick(70)
+    }
+    steps.finish()
+    let different = 0u64
+    for i in 0..whole.canvas.pixels.len() {
+        if whole.canvas.pixels[i] != steps.canvas.pixels[i] { different += 1 }
+    }
+    assert different == 0
+}
+
+test "what cannot be drawn is refused" {
+    let line = "<path d=\"M1,1L2,2\" data-l=\"1.4\" stroke=\"#000\" data-t"
+    assert refusal("$line=\"0 10\"/>") == "accepted"
+    assert refusal("<circle r=\"5\"/>") == "<circle>"
+    assert refusal("<path d=\"M1,1L2,2\" data-l=\"1.4\" stroke=\"#000\" opacity=\".5\" data-t=\"0 10\"/>") == "<path opacity>"
+    assert refusal("<path d=\"M1,1L2,2\" data-l=\"1.4\" stroke=\"red\" data-t=\"0 10\"/>") == "the color red"
+    assert refusal("<path d=\"M1,1L2,2\" stroke=\"#000\" data-t=\"0 10\"/>") == "a stroke without a length"
+    assert refusal("$line=\"0 10\"/>$line=\"5 10\"/>") == "strokes drawn at the same time"
+    assert refusal("<use href=\"#nope\" stroke=\"#000\" data-t=\"0 10\"/>") == "the missing letter #nope"
+    assert refusal("$line=\"0 10\" transform=\"matrix(2 0 0 1 0 0)\"/>") == "the transform matrix(2 0 0 1 0 0)"
+    assert refusal("<path d=\"M1,1L2") == "the file ends inside a tag"
+    assert refusal("$line=\"0\"/>") == "the numbers in \"0\""
+}

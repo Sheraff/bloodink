@@ -1,0 +1,167 @@
+/// The file around the video: ISO/IEC 14496-12 and -15.
+namespace bloodink
+
+/// Ticks per second. Frames are a whole number of them, and QuickTime likes this one.
+priv const CLOCK: u64 = 600
+
+/// Starts a box, and returns where its size has to go.
+priv fn open_box(mut out: std.bytes.Bytes, name: str) -> u64 {
+    let at = out.len()
+    out.push_u32_be(0)
+    out.push_str(name)
+    at
+}
+
+priv fn close_box(mut out: std.bytes.Bytes, at: u64) { out.put_u32_be(at, (out.len() - at).to_u32()) }
+
+/// The matrix that changes nothing.
+priv fn push_identity(mut out: std.bytes.Bytes) {
+    for v in [0x10000u32, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000] { out.push_u32_be(v) }
+}
+
+priv fn push_zeros(mut out: std.bytes.Bytes, count: u64) { for _ in 0..count { out.push_byte(0) } }
+
+/// The table of contents goes first, so that playing can start before everything is there.
+pub fn Video.to_mp4(v: Video) -> std.bytes.Bytes {
+    let count = v.sizes.len()
+    let duration = (count * CLOCK / FPS).to_u32()
+    let out = std.bytes.Bytes.with_capacity(v.frames.len() + count * 4 + 1024)
+
+    let ftyp = open_box(mut out, "ftyp")
+    out.push_str("isom")
+    out.push_u32_be(512)
+    out.push_str("isomiso2avc1mp41")
+    close_box(mut out, ftyp)
+
+    let moov = open_box(mut out, "moov")
+    let mvhd = open_box(mut out, "mvhd")
+    push_zeros(mut out, 12)
+    out.push_u32_be(CLOCK.to_u32())
+    out.push_u32_be(duration)
+    out.push_u32_be(0x10000)
+    out.push_u16_be(0x100)
+    push_zeros(mut out, 10)
+    push_identity(mut out)
+    push_zeros(mut out, 24)
+    out.push_u32_be(2)
+    close_box(mut out, mvhd)
+
+    let trak = open_box(mut out, "trak")
+    let tkhd = open_box(mut out, "tkhd")
+    out.push_u32_be(3)
+    push_zeros(mut out, 8)
+    out.push_u32_be(1)
+    out.push_u32_be(0)
+    out.push_u32_be(duration)
+    push_zeros(mut out, 16)
+    push_identity(mut out)
+    out.push_u32_be((WIDTH << 16).to_u32())
+    out.push_u32_be((HEIGHT << 16).to_u32())
+    close_box(mut out, tkhd)
+
+    let mdia = open_box(mut out, "mdia")
+    let mdhd = open_box(mut out, "mdhd")
+    push_zeros(mut out, 12)
+    out.push_u32_be(CLOCK.to_u32())
+    out.push_u32_be(duration)
+    out.push_u16_be(0x55c4) // no language
+    out.push_u16_be(0)
+    close_box(mut out, mdhd)
+    let hdlr = open_box(mut out, "hdlr")
+    push_zeros(mut out, 8)
+    out.push_str("vide")
+    push_zeros(mut out, 12)
+    out.push_str("Bloodink")
+    out.push_byte(0)
+    close_box(mut out, hdlr)
+
+    let minf = open_box(mut out, "minf")
+    let vmhd = open_box(mut out, "vmhd")
+    out.push_u32_be(1)
+    push_zeros(mut out, 8)
+    close_box(mut out, vmhd)
+    let dinf = open_box(mut out, "dinf")
+    let dref = open_box(mut out, "dref")
+    out.push_u32_be(0)
+    out.push_u32_be(1)
+    let url = open_box(mut out, "url ")
+    out.push_u32_be(1) // in this file
+    close_box(mut out, url)
+    close_box(mut out, dref)
+    close_box(mut out, dinf)
+
+    let stbl = open_box(mut out, "stbl")
+    let stsd = open_box(mut out, "stsd")
+    out.push_u32_be(0)
+    out.push_u32_be(1)
+    let avc1 = open_box(mut out, "avc1")
+    push_zeros(mut out, 6)
+    out.push_u16_be(1)
+    push_zeros(mut out, 16)
+    out.push_u16_be(WIDTH.to_u16())
+    out.push_u16_be(HEIGHT.to_u16())
+    out.push_u32_be(0x480000)
+    out.push_u32_be(0x480000)
+    out.push_u32_be(0)
+    out.push_u16_be(1)
+    push_zeros(mut out, 32)
+    out.push_u16_be(24)
+    out.push_u16_be(0xffff)
+    let avcc = open_box(mut out, "avcC")
+    let sequence = sequence_header()
+    let picture = picture_header()
+    out.push_byte(1)
+    out.push_bytes(sequence.view_of()[1..4])
+    out.push_byte(0xff)
+    out.push_byte(0xe1)
+    out.push_u16_be(sequence.len().to_u16())
+    out.push_bytes(sequence)
+    out.push_byte(1)
+    out.push_u16_be(picture.len().to_u16())
+    out.push_bytes(picture)
+    close_box(mut out, avcc)
+    let colr = open_box(mut out, "colr")
+    out.push_str("nclx")
+    for _ in 0..3 { out.push_u16_be(1) }
+    out.push_byte(0)
+    close_box(mut out, colr)
+    close_box(mut out, avc1)
+    close_box(mut out, stsd)
+
+    let stts = open_box(mut out, "stts")
+    out.push_u32_be(0)
+    out.push_u32_be(1)
+    out.push_u32_be(count.to_u32())
+    out.push_u32_be((CLOCK / FPS).to_u32())
+    close_box(mut out, stts)
+    let stss = open_box(mut out, "stss")
+    out.push_u32_be(0)
+    out.push_u32_be(1)
+    out.push_u32_be(1)
+    close_box(mut out, stss)
+    let stsc = open_box(mut out, "stsc")
+    out.push_u32_be(0)
+    out.push_u32_be(1)
+    out.push_u32_be(1)
+    out.push_u32_be(count.to_u32())
+    out.push_u32_be(1)
+    close_box(mut out, stsc)
+    let stsz = open_box(mut out, "stsz")
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    out.push_u32_be(count.to_u32())
+    for size in v.sizes { out.push_u32_be(size) }
+    close_box(mut out, stsz)
+    let stco = open_box(mut out, "stco")
+    out.push_u32_be(0)
+    out.push_u32_be(1)
+    let offset = out.len()
+    out.push_u32_be(0)
+    for box in [stco, stbl, minf, mdia, trak, moov] { close_box(mut out, box) }
+
+    out.put_u32_be(offset, (out.len() + 8).to_u32())
+    let mdat = open_box(mut out, "mdat")
+    out.push_bytes(v.frames)
+    close_box(mut out, mdat)
+    out
+}

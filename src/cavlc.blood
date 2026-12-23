@@ -1,0 +1,176 @@
+/// The variable-length codes of H.264 (CAVLC, clause 9.2): a block of coefficients as bits.
+///
+/// In the tables, the low byte of an entry is the number of bits and the rest is the code itself.
+namespace bloodink
+
+pub struct BitWriter {
+    bytes: std.bytes.Bytes
+    priv held: u64
+    priv count: u64
+}
+
+pub fn BitWriter.new() -> BitWriter { BitWriter { bytes: std.bytes.Bytes.new(), held: 0, count: 0 } }
+
+/// Appends the low `count` bits of `value`, 32 at most.
+@inline
+pub fn BitWriter.put(mut w: BitWriter, value: u32, count: u64) {
+    w.held = w.held << count | value.to_u64()
+    w.count += count
+    while w.count >= 8 {
+        w.count -= 8
+        w.bytes.push_byte((w.held >> w.count).to_u8())
+    }
+    w.held &= (1 << w.count) - 1
+}
+
+/// Exp-Golomb code: small numbers are short.
+pub fn BitWriter.unsigned(mut w: BitWriter, value: u32) {
+    let digits = 32 - (value + 1).leading_zeros().to_u64()
+    w.put(0, digits - 1)
+    w.put(value + 1, digits)
+}
+
+pub fn BitWriter.signed(mut w: BitWriter, value: i32) {
+    w.unsigned(if value > 0 { value.to_u32() * 2 - 1 } else { (-value).to_u32() * 2 })
+}
+
+/// Ends the unit with a one and fills the last byte.
+pub fn BitWriter.finish(mut w: BitWriter) {
+    w.put(1, 1)
+    if w.count > 0 { w.put(0, 8 - w.count) }
+}
+
+priv fn BitWriter.code(mut w: BitWriter, entry: u16) { w.put((entry >> 8).to_u32(), (entry & 0xff).to_u64()) }
+
+/// Which coefficients follow each other from low to high frequency, as places in a 4 by 4 block.
+const ZIGZAG: [u8; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15]
+
+/// Writes coefficients, given from low to high frequency, and returns how many are not zero.
+/// `nearby` is how many the blocks around this one have on average, which picks the table. The four of
+/// chroma's lowest frequencies have a table of their own.
+pub fn BitWriter.block(mut w: BitWriter, levels: [i32], nearby: u64) -> u64 {
+    let found = [0i32; 16]
+    let runs = [0u64; 16]
+    let total = 0u64
+    // From here on, everything goes from high to low frequency.
+    let i = levels.len()
+    while i > 0 {
+        i -= 1
+        if levels[i] != 0 {
+            found[total] = levels[i]
+            total += 1
+        } else if total > 0 {
+            runs[total - 1] += 1
+        }
+    }
+    let ones = 0u64
+    while ones < total && ones < 3 && (found[ones] == 1 || found[ones] == -1) { ones += 1 }
+    let chroma = levels.len() == 4
+    if chroma {
+        w.code(CHROMA_TOKENS[total * 4 + ones])
+    } else {
+        let table: u64 = if nearby < 2 { 0 } else if nearby < 4 { 1 } else if nearby < 8 { 2 } else { 3 }
+        w.code(TOKENS[table * 68 + total * 4 + ones])
+    }
+    if total == 0 { return 0 }
+    for i in 0..ones { w.put(if found[i] < 0 { 1 } else { 0 }, 1) }
+    let suffix: u64 = if total > 10 && ones < 3 { 1 } else { 0 }
+    for i in ones..total {
+        let level = found[i]
+        let size = level.abs().to_u32()
+        let code = if level > 0 { size * 2 - 2 } else { size * 2 - 1 }
+        // It would have counted as a one.
+        if i == ones && ones < 3 { code -= 2 }
+        if suffix == 0 && code < 14 {
+            w.put(1, code.to_u64() + 1)
+        } else if suffix == 0 && code < 30 {
+            w.put(1, 15)
+            w.put(code - 14, 4)
+        } else if suffix > 0 && code < (15u32 << suffix.to_u32()) {
+            w.put(1, (code >> suffix.to_u32()).to_u64() + 1)
+            w.put(code & ((1u32 << suffix.to_u32()) - 1), suffix)
+        } else {
+            w.put(1, 16)
+            w.put(code - (if suffix == 0 { 30u32 } else { 15u32 << suffix.to_u32() }), 12)
+        }
+        if suffix == 0 { suffix = 1 }
+        if suffix < 6 && size > (3u32 << (suffix - 1).to_u32()) { suffix += 1 }
+    }
+    let zeros = 0u64
+    for i in 0..total { zeros += runs[i] }
+    if total < levels.len() {
+        w.code(if chroma { CHROMA_ZEROS[(total - 1) * 4 + zeros] } else { ZEROS[(total - 1) * 16 + zeros] })
+    }
+    for i in 0..total - 1 {
+        if zeros == 0 { break }
+        w.code(RUNS[(std.num.min(zeros, 7) - 1) * 16 + runs[i]])
+        zeros -= runs[i]
+    }
+    total
+}
+
+/// How many coefficients there are, times four, plus how many ones they end with. Four tables.
+priv const TOKENS: [u16; 272] = [
+    257, 0, 0, 0, 1286, 258, 0, 0, 1800, 1030, 259, 0, 1801, 1544, 1287, 773, 1802,
+    1545, 1288, 774, 1803, 1546, 1289, 1031, 3853, 1547, 1290, 1032, 2829, 3597, 1291, 1033, 2061, 2573,
+    3341, 1034, 3854, 3598, 2317, 1035, 2830, 2574, 3342, 3085, 3855, 3599, 2318, 3086, 2831, 2575, 3343,
+    2062, 3856, 271, 2319, 3087, 2832, 3600, 3344, 2063, 1808, 2576, 2320, 3088, 1040, 1552, 1296, 2064,
+    770, 0, 0, 0, 2822, 514, 0, 0, 1798, 1797, 771, 0, 1799, 2566, 2310, 1284, 1800,
+    1542, 1286, 1028, 1032, 1543, 1287, 1541, 1801, 1544, 1288, 2054, 3851, 1545, 1289, 1030, 2827, 3595,
+    3339, 1031, 3852, 2571, 2315, 1033, 2828, 3596, 3340, 3083, 2060, 2572, 2316, 2059, 3853, 3597, 3341,
+    3084, 2829, 2573, 2317, 3085, 1805, 2830, 1549, 2061, 2318, 2062, 2574, 269, 1806, 1550, 1294, 1038,
+    3844, 0, 0, 0, 3846, 3588, 0, 0, 2822, 3845, 3332, 0, 2054, 3077, 3589, 3076, 3847,
+    2565, 2821, 2820, 2823, 2053, 2309, 2564, 2311, 3590, 3334, 2308, 2055, 2566, 2310, 2052, 3848, 3591,
+    3335, 3333, 2824, 3592, 2567, 3078, 3849, 2568, 3336, 3079, 2825, 3593, 2312, 3080, 2057, 2569, 3337,
+    2056, 3338, 1801, 2313, 3081, 2314, 3082, 2826, 2570, 1290, 2058, 1802, 1546, 266, 1034, 778, 522,
+    774, 0, 0, 0, 6, 262, 0, 0, 1030, 1286, 1542, 0, 2054, 2310, 2566, 2822, 3078,
+    3334, 3590, 3846, 4102, 4358, 4614, 4870, 5126, 5382, 5638, 5894, 6150, 6406, 6662, 6918, 7174, 7430,
+    7686, 7942, 8198, 8454, 8710, 8966, 9222, 9478, 9734, 9990, 10246, 10502, 10758, 11014, 11270, 11526, 11782,
+    12038, 12294, 12550, 12806, 13062, 13318, 13574, 13830, 14086, 14342, 14598, 14854, 15110, 15366, 15622, 15878, 16134,
+]
+
+/// The same for the lowest frequencies of chroma.
+priv const CHROMA_TOKENS: [u16; 20] = [
+    258, 0, 0, 0,
+    1798, 257, 0, 0,
+    1030, 1542, 259, 0,
+    774, 775, 519, 1286,
+    518, 776, 520, 7,
+]
+
+/// How many zeros are between coefficients, for each number of coefficients.
+priv const ZEROS: [u16; 240] = [
+    257, 771, 515, 772, 516, 773, 517, 774, 518, 775, 519, 776, 520, 777, 521, 265,
+    1795, 1539, 1283, 1027, 771, 1284, 1028, 772, 516, 773, 517, 774, 518, 262, 6, 0,
+    1284, 1795, 1539, 1283, 1028, 772, 1027, 771, 516, 773, 517, 262, 261, 6, 0, 0,
+    773, 1795, 1284, 1028, 1539, 1283, 1027, 772, 771, 516, 517, 261, 5, 0, 0, 0,
+    1284, 1028, 772, 1795, 1539, 1283, 1027, 771, 516, 261, 260, 5, 0, 0, 0, 0,
+    262, 261, 1795, 1539, 1283, 1027, 771, 515, 260, 259, 6, 0, 0, 0, 0, 0,
+    262, 261, 1283, 1027, 771, 770, 515, 260, 259, 6, 0, 0, 0, 0, 0, 0,
+    262, 260, 261, 771, 770, 514, 515, 259, 6, 0, 0, 0, 0, 0, 0, 0,
+    262, 6, 260, 770, 514, 259, 258, 261, 0, 0, 0, 0, 0, 0, 0, 0,
+    261, 5, 259, 770, 514, 258, 260, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    4, 260, 259, 515, 257, 771, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    4, 260, 258, 257, 259, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    3, 259, 257, 258, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    2, 258, 257, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 257, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+/// The same for the lowest frequencies of chroma.
+priv const CHROMA_ZEROS: [u16; 12] = [
+    257, 258, 259, 3,
+    257, 258, 2, 0,
+    257, 1, 0, 0,
+]
+
+/// How many of the zeros come next, for each number of zeros left.
+priv const RUNS: [u16; 112] = [
+    257, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    257, 258, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    770, 514, 258, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    770, 514, 258, 259, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    770, 514, 771, 515, 259, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    770, 3, 259, 771, 515, 1283, 1027, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1795, 1539, 1283, 1027, 771, 515, 259, 260, 261, 262, 263, 264, 265, 266, 267, 0,
+]

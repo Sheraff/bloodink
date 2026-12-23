@@ -1,0 +1,121 @@
+/// How much of every pixel a filled shape covers: the masks of letters.
+namespace bloodink
+
+/// A rectangle of the canvas, and how covered its pixels are.
+pub struct Cover {
+    left: i64
+    top: i64
+    width: u64
+    height: u64
+    /// 0 to 255, row by row.
+    alpha: Vec<u8>
+    /// Scratch space: what each pixel adds to the ones on its right.
+    steps: Vec<f32>
+}
+
+pub fn Cover.new() -> Cover { Cover { left: 0, top: 0, width: 0, height: 0, alpha: [], steps: [] } }
+
+/// Shapes can be anywhere, but nobody sees what is further out than this, in pixels.
+priv const FAR: f32 = 4096.0
+
+priv fn near(v: f32) -> f32 { std.num.clamp(v, -FAR, FAR) }
+
+/// Fills the inside of `t`. The covered area is exact, except where edges of the same shape cross inside a pixel.
+pub fn Cover.fill(mut c: Cover, t: Trail) {
+    c.alpha.clear()
+    c.steps.clear()
+    c.width = 0
+    c.height = 0
+    if t.xs.is_empty() { return }
+    let (left, right) = (FAR, -FAR)
+    let (top, bottom) = (FAR, -FAR)
+    for i in 0..t.xs.len() {
+        left = std.num.min(left, near(t.xs[i]))
+        right = std.num.max(right, near(t.xs[i]))
+        top = std.num.min(top, near(t.ys[i]))
+        bottom = std.num.max(bottom, near(t.ys[i]))
+    }
+    c.left = left.floor().to_i64()
+    c.top = top.floor().to_i64()
+    c.width = (right.ceil().to_i64() - c.left).to_u64() + 2
+    c.height = (bottom.ceil().to_i64() - c.top).to_u64()
+    lengthen(mut c.steps, c.width * c.height, 0.0)
+    lengthen(mut c.alpha, c.width * c.height, 0)
+    let dx = c.left.to_f32()
+    let dy = c.top.to_f32()
+    for s in 0..t.closed.len() {
+        let from = t.starts[s]
+        let to = t.starts[s + 1]
+        if to - from < 3 { continue }
+        let last = to - 1
+        for i in from..to {
+            edge(mut c.steps, c.width, near(t.xs[last]) - dx, near(t.ys[last]) - dy, near(t.xs[i]) - dx, near(t.ys[i]) - dy)
+            last = i
+        }
+    }
+    for y in 0..c.height {
+        let sum = 0.0f32
+        for i in y * c.width..(y + 1) * c.width {
+            sum += c.steps[i]
+            c.alpha[i] = (std.num.min(sum.abs(), 1.0) * 255.0 + 0.5).to_u8()
+        }
+    }
+}
+
+/// Which of the 16 pixels from (`x`, `y`) on show anything, one bit each.
+@overflow(wrap)
+fn Cover.shown(c: Cover, x: u64, y: u64) -> u32 {
+    let row = y.to_i64() - c.top
+    if row < 0 || row.to_u64() >= c.height { return 0 }
+    let bits = 0u32
+    let first = x.to_i64() - c.left
+    let line = c.alpha.view_of()[row.to_u64() * c.width..(row.to_u64() + 1) * c.width]
+    for i in 0..16 {
+        let at = first + i.to_i64()
+        if at >= 0 && at.to_u64() < line.len() && line[at.to_u64()] != 0 { bits |= 1u32 << i.to_u32() }
+    }
+    bits
+}
+
+/// Adds one edge: in every row it crosses, the pixels on its right gain the height it spans there, and
+/// those it passes through gain the part of that on its right.
+priv fn edge(mut steps: [f32], width: u64, ax: f32, ay: f32, bx: f32, by: f32) {
+    if ay == by { return }
+    let down = ay < by
+    let sign: f32 = if down { 1.0 } else { -1.0 }
+    let (x, y0, x_end, y1) = if down { (ax, ay, bx, by) } else { (bx, by, ax, ay) }
+    let slope = (x_end - x) / (y1 - y0)
+    for row in y0.to_u64()..y1.ceil().to_u64() {
+        let high = std.num.max(row.to_f32(), y0)
+        let low = std.num.min((row + 1).to_f32(), y1)
+        // From the start each time, so that errors do not add up and leave the rectangle.
+        let xa = x + slope * (high - y0)
+        let xb = x + slope * (low - y0)
+        let d = (low - high) * sign
+        let from = std.num.max(std.num.min(xa, xb), 0.0)
+        let to = std.num.max(xa, xb)
+        let first = from.to_u64()
+        let end = std.num.min(to.ceil().to_u64(), width - 1)
+        let line = row * width
+        if end <= first + 1 {
+            let right = 0.5 * (from + to) - first.to_f32()
+            steps[line + first] += d - d * right
+            steps[line + first + 1] += d * right
+            continue
+        }
+        let s = 1.0 / (to - from)
+        let into = from - first.to_f32()
+        let covered = 0.5 * s * (1.0 - into) * (1.0 - into)
+        steps[line + first] += d * covered
+        // How much of pixel `i` is right of the edge, on average over the height.
+        let before = covered
+        for i in first + 1..end {
+            let x = i.to_f32()
+            let past = x + 1.0 - std.num.min(x + 1.0, to)
+            let here = s * (x - from + 0.5 * (1.0 - past * past))
+            steps[line + i] += d * (here - before)
+            before = here
+        }
+        steps[line + end] += d * (1.0 - before)
+    }
+}

@@ -1,0 +1,243 @@
+/// Plays the timeline of a drawing, from start to end.
+namespace bloodink
+
+priv const NOTHING: f64 = -1.0
+
+pub struct Player {
+    drawing: Drawing
+    /// From the drawing's own units to pixels.
+    fit: Transform
+    canvas: Canvas
+    /// The tiles that changed in the last step. A tile can be in it twice.
+    dirty: Vec<u16>
+    priv layer: Layer
+    /// The stroke being drawn, or the next one.
+    priv next: u64
+    /// Whether the fields below are about that stroke.
+    priv started: bool
+    priv trail: Trail
+    priv radius: f32
+    /// Whether ink is simply everything within the radius of the trail, but for the tips of sharp corners.
+    priv plain: bool
+    /// How much of the trail has been drawn, or `NOTHING`: even at zero there is a dot.
+    priv drawn: f64
+}
+
+pub fn Player.new(move drawing: Drawing) -> Player {
+    let room_x = (WIDTH - MARGIN_X * 2).to_f64()
+    let room_y = (HEIGHT - MARGIN_Y * 2).to_f64()
+    let scale = std.num.min(room_x / drawing.width, room_y / drawing.height)
+    let fit = Transform {
+        a: scale
+        x: MARGIN_X.to_f64() + (room_x - drawing.width * scale) / 2.0
+        y: MARGIN_Y.to_f64() + (room_y - drawing.height * scale) / 2.0
+    }
+    Player {
+        drawing, fit, canvas: Canvas.new(), dirty: [], layer: Layer.new(), next: 0, started: false
+        trail: Trail.new(), radius: 0.0, plain: true, drawn: NOTHING
+    }
+}
+
+/// Back to an empty board. The tiles that had ink are the ones that changed.
+pub fn Player.restart(mut p: Player) {
+    p.layer.lift()
+    p.dirty.clear()
+    p.next = 0
+    p.started = false
+    for tile in 0..TILES {
+        let pixels = p.canvas.pixels.slice_mut(tile * TILE_PIXELS, (tile + 1) * TILE_PIXELS)
+        if !(pixels.all { c => c == PAPER }) {
+            std.slice.fill(mut pixels, PAPER)
+            p.dirty.push(tile.to_u16())
+        }
+    }
+}
+
+pub fn Player.finish(mut p: Player) { p.seek(p.drawing.duration) }
+
+/// Moves on to a moment of the timeline, in milliseconds. Mirrors `Ink.seek` in the site's src/ink.ts.
+pub fn Player.seek(mut p: Player, now: u64) {
+    p.dirty.clear()
+    while p.next < p.drawing.strokes.len() {
+        let s = p.drawing.strokes[p.next]
+        if now < s.start { return }
+        // There is one pen: once it starts on the next stroke, it is done with this one.
+        let done = now >= s.end || (p.next + 1 < p.drawing.strokes.len() && now >= p.drawing.strokes[p.next + 1].start)
+        if !p.started { p.begin(s) }
+        let part = if done { 1.0 } else {
+            let left = 1.0 - (now - s.start).to_f64() / (s.end - s.start).to_f64()
+            1.0 - left * left
+        }
+        let opacity: u32 = 255
+        if s.filled {
+            opacity = (part * 255.0 + 0.5).to_u32()
+            for slot in 0..p.layer.tile_of.len() { p.layer.refresh(slot) }
+        } else {
+            let pen = p.drawing.pens[s.pen]
+            let length = if done { std.f64.INFINITY } else { part * pen.length * p.fit.scale() * s.place.scale() }
+            p.draw(s, length)
+        }
+        p.layer.paint(mut p.canvas, s.color, opacity, mut p.dirty)
+        if !done { return }
+        p.layer.lift()
+        p.started = false
+        p.next += 1
+    }
+}
+
+priv fn Player.begin(mut p: Player, s: Stroke) {
+    let pen = p.drawing.pens[s.pen]
+    let place = p.fit.after(s.place)
+    let area = Area { left: MARGIN_X, top: MARGIN_Y, right: WIDTH - MARGIN_X, bottom: HEIGHT - MARGIN_Y }
+    p.layer.role = .Free
+    if pen.clip is .Some(clip) {
+        p.trail.follow(p.drawing.clips[clip], place)
+        p.layer.role = .Masked
+    } else if s.filled {
+        p.trail.follow(pen.path, place)
+        p.layer.role = .Filled
+    }
+    if p.layer.role != Role.Free {
+        p.layer.cover.fill(p.trail)
+        let c = p.layer.cover
+        let inside = Area {
+            left: std.num.max(area.left, std.num.max(c.left, 0).to_u64())
+            top: std.num.max(area.top, std.num.max(c.top, 0).to_u64())
+            right: std.num.min(area.right, std.num.max(c.left + c.width.to_i64(), 0).to_u64())
+            bottom: std.num.min(area.bottom, std.num.max(c.top + c.height.to_i64(), 0).to_u64())
+        }
+        if p.layer.role == Role.Masked { area = inside }
+        if p.layer.role == Role.Filled && inside.left < inside.right && inside.top < inside.bottom {
+            for row in inside.top / 16..(inside.bottom + 15) / 16 {
+                for column in inside.left / 16..(inside.right + 15) / 16 { let _ = p.layer.slot(p.canvas, row * COLUMNS + column) }
+            }
+        }
+    }
+    p.trail.follow(pen.path, place, if s.round_cap { TOLERANCE } else { FLAT_TOLERANCE })
+    p.radius = (pen.width * place.scale() / 2.0).to_f32()
+    p.plain = s.round_cap && !p.has_cut_corners(s.join)
+    p.drawn = NOTHING
+    p.layer.area = area
+    p.started = true
+    if s.filled { p.draw(s, std.f64.INFINITY) }
+}
+
+/// Moves the pen on until it has drawn `length` pixels, or everything.
+priv fn Player.draw(mut p: Player, s: Stroke, length: f64) {
+    let all = length == std.f64.INFINITY
+    // Two pieces of a line can disagree with the whole line about a sample on its edge. The finished stroke is always
+    // drawn as a whole, so that it is the same however often one looked. Before that, a round end can also stick
+    // out past a corner that has been cut off, where the next frame has no ink.
+    if p.drawn >= 0.0 && (all || (s.round_cap && !p.plain)) {
+        p.layer.wipe()
+        p.drawn = NOTHING
+    }
+    for shape in 0..p.trail.closed.len() {
+        let first = p.trail.starts[shape]
+        let end = p.trail.starts[shape + 1]
+        if end - first == 1 {
+            if s.round_cap && p.trail.drawn[shape] { p.dot(first) }
+            continue
+        }
+        let total = p.trail.lengths[end - 1]
+        let to = std.num.min(length, total)
+        // The piece the pen was on, or the one it is about to enter.
+        let i = first + 1
+        while i + 1 < end && p.trail.lengths[i] < p.drawn { i += 1 }
+        if s.round_cap && !p.plain { p.dot(first) }
+        while i < end && (i == first + 1 || p.trail.lengths[i - 1] < to) {
+            let before = p.trail.lengths[i - 1]
+            let piece = p.trail.lengths[i] - before
+            let from = std.num.clamp((p.drawn - before) / piece, 0.0, 1.0)
+            let until = std.num.clamp((to - before) / piece, 0.0, 1.0)
+            p.piece(i, from.to_f32(), until.to_f32())
+            if i > first + 1 && p.drawn <= before { p.joint(s.join, i - 2, i - 1, i) }
+            i += 1
+        }
+        if s.round_cap && !p.plain { p.end(i - 1, to) }
+        if all && p.trail.closed[shape] && end - first > 2 { p.joint(s.join, end - 2, first, first + 1) }
+    }
+    p.drawn = length
+}
+
+/// The round end of a pen that is `to` pixels along, on the line to point `i`.
+priv fn Player.end(mut p: Player, i: u64, to: f64) {
+    let t = p.trail
+    let part = std.num.clamp((to - t.lengths[i - 1]) / (t.lengths[i] - t.lengths[i - 1]), 0.0, 1.0).to_f32()
+    p.layer.stamp(p.canvas, Capsule {
+        ax: t.xs[i - 1], ay: t.ys[i - 1], dx: t.xs[i] - t.xs[i - 1], dy: t.ys[i] - t.ys[i - 1], from: part, to: part, radius: p.radius
+    })
+}
+
+priv fn Player.dot(mut p: Player, i: u64) {
+    p.layer.stamp(p.canvas, Capsule {
+        ax: p.trail.xs[i], ay: p.trail.ys[i], dx: 0.0, dy: 0.0, from: 0.0, to: 0.0, radius: p.radius
+    })
+}
+
+/// Draws the line to point `i` from the one before it, between two parts of its length.
+priv fn Player.piece(mut p: Player, i: u64, from: f32, to: f32) {
+    let t = p.trail
+    let (ax, ay) = (t.xs[i - 1], t.ys[i - 1])
+    let (dx, dy) = (t.xs[i] - ax, t.ys[i] - ay)
+    if p.plain {
+        p.layer.stamp(p.canvas, Capsule { ax, ay, dx, dy, from, to, radius: p.radius })
+        return
+    }
+    if to <= from { return }
+    let side = p.radius / (dx * dx + dy * dy).sqrt()
+    let (nx, ny) = (-dy * side, dx * side)
+    let (x0, y0) = (ax + dx * from, ay + dy * from)
+    let (x1, y1) = (ax + dx * to, ay + dy * to)
+    p.layer.stamp(p.canvas, Convex.around([x0 + nx, x1 + nx, x1 - nx, x0 - nx], [y0 + ny, y1 + ny, y1 - ny, y0 - ny]))
+}
+
+/// Sharper corners than this, in pen widths from the inside to the tip, are cut off.
+priv const MITER_LIMIT: f32 = 4.0
+
+/// One plus the cosine of the bend at point `b`, which is two over the square of what the limit is about, and the
+/// directions before and after it.
+priv fn Trail.bend(t: Trail, a: u64, b: u64, c: u64) -> (f32, (f32, f32), (f32, f32)) {
+    let u = unit(t.xs[b] - t.xs[a], t.ys[b] - t.ys[a])
+    let v = unit(t.xs[c] - t.xs[b], t.ys[c] - t.ys[b])
+    (1.0 + u.0 * v.0 + u.1 * v.1, u, v)
+}
+
+priv fn has_tip(open: f32) -> bool { open * MITER_LIMIT * MITER_LIMIT >= 2.0 }
+
+priv fn Player.has_cut_corners(p: Player, join: Join) -> bool {
+    if join == Join.Round { return false }
+    if join == Join.Bevel { return true }
+    for shape in 0..p.trail.closed.len() {
+        let (first, end) = (p.trail.starts[shape], p.trail.starts[shape + 1])
+        if end - first < 3 { continue }
+        for b in first + 1..end - 1 {
+            if p.trail.corners[b] && !has_tip(p.trail.bend(b - 1, b, b + 1).0) { return true }
+        }
+        if p.trail.closed[shape] && !has_tip(p.trail.bend(end - 2, first, first + 1).0) { return true }
+    }
+    false
+}
+
+/// Fills the gap on the outside of the bend at point `b`, on the way from `a` to `c`.
+priv fn Player.joint(mut p: Player, join: Join, a: u64, b: u64, c: u64) {
+    let round = !p.trail.corners[b] || join == Join.Round
+    // Lines with round ends have filled it already.
+    if round && p.plain { return }
+    let (x, y) = (p.trail.xs[b], p.trail.ys[b])
+    let (open, u, v) = p.trail.bend(a, b, c)
+    if round {
+        p.layer.stamp(p.canvas, Wedge { x, y, ux: u.0, uy: u.1, vx: v.0, vy: v.1, radius: p.radius })
+        return
+    }
+    let r = if u.0 * v.1 - u.1 * v.0 > 0.0 { p.radius } else { -p.radius }
+    let (x1, y1) = (u.1 * r, -u.0 * r)
+    let (x2, y2) = (v.1 * r, -v.0 * r)
+    let (tip_x, tip_y) = if join == Join.Miter && has_tip(open) { ((x1 + x2) / open, (y1 + y2) / open) } else { (x2, y2) }
+    p.layer.stamp(p.canvas, Convex.around([x, x + x1, x + tip_x, x + x2], [y, y + y1, y + tip_y, y + y2]))
+}
+
+priv fn unit(x: f32, y: f32) -> (f32, f32) {
+    let length = (x * x + y * y).sqrt()
+    (x / length, y / length)
+}

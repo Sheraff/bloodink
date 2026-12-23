@@ -1,0 +1,372 @@
+/// The canvas, and the stroke being drawn on it.
+///
+/// A stroke only ever grows. Every pixel it touches has 64 sample points and remembers which ones are under ink, so a
+/// frame only has to add the ink since the last one, and nothing is drawn twice. The canvas is cut into tiles
+/// of 16 by 16 pixels, the blocks that video is made of.
+namespace bloodink
+
+/// The size chat apps and social sites expect next to a link.
+pub const WIDTH: u64 = 1200
+pub const HEIGHT: u64 = 630
+const MARGIN_X: u64 = 60
+const MARGIN_Y: u64 = 45
+
+pub const COLUMNS: u64 = 75
+pub const ROWS: u64 = 40
+pub const TILES: u64 = 3000
+pub const TILE_PIXELS: u64 = 256
+const PAPER: u32 = 0xffffff
+
+/// The samples form a lattice: 64 different columns and 64 different rows, so that lines in any
+/// direction, upright ones included, cover them evenly.
+priv const LATTICE: u64 = 19
+/// No point of a pixel is further from its middle.
+priv const HALF_PIXEL: f32 = 0.7072
+priv const HALF_TILE: f32 = 11.3138
+priv const FULL: u64 = 0xffff_ffff_ffff_ffff
+priv const NO_SLOT: u16 = 0xffff
+
+/// Pixels, as half-open ranges.
+@derive(Copy)
+struct Area { left: u64, top: u64, right: u64, bottom: u64 }
+
+pub struct Canvas {
+    /// `0xRRGGBB`, one tile after the other.
+    pixels: Vec<u32>
+}
+
+pub fn Canvas.new() -> Canvas { Canvas { pixels: std.Vec.filled(TILES * TILE_PIXELS, PAPER) } }
+
+/// Copies all of `items` to the end of `v` in one go.
+fn append<T: std.Copy>(mut v: Vec<T>, items: [T]) {
+    v.items.reserve(items.len())
+    v.items.copy_from_slice(v.len(), items, 0, items.len())
+}
+
+/// Adds copies of `x` until there are `count` items.
+fn lengthen<T: std.Copy>(mut v: Vec<T>, count: u64, x: T) {
+    if v.len() < count { v.items.reserve(count - v.len()) }
+    while v.len() < count { v.push(x.clone()) }
+}
+
+/// The ink of one stroke, in the tiles it touches.
+struct Layer {
+    /// Where the ink can go.
+    area: Area
+    /// A mask that hides some of it, if any.
+    cover: Cover
+    role: Role
+    /// Which slot below belongs to each tile of the canvas.
+    slot_of: Vec<u16>
+    tile_of: Vec<u16>
+    masks: Vec<u64>
+    /// The canvas below the ink.
+    under: Vec<u32>
+    /// Slots that have changed since they were last painted.
+    fresh: Vec<u16>
+    is_fresh: Vec<bool>
+    sample_x: Vec<f32>
+    sample_y: Vec<f32>
+}
+
+fn Layer.new() -> Layer {
+    Layer {
+        area: Area { left: 0, top: 0, right: 0, bottom: 0 }
+        cover: Cover.new()
+        role: .Free
+        slot_of: std.Vec.filled(TILES, NO_SLOT)
+        tile_of: []
+        masks: []
+        under: []
+        fresh: []
+        is_fresh: []
+        sample_x: [(i.to_f32() + 0.5) / 64.0 - 0.5 for i in 0..64]
+        sample_y: [((i * LATTICE % 64).to_f32() + 0.5) / 64.0 - 0.5 for i in 0..64]
+    }
+}
+
+/// Leaves the ink on the canvas and takes a clean sheet.
+fn Layer.lift(mut l: Layer) {
+    for tile in l.tile_of { l.slot_of[tile] = NO_SLOT }
+    l.tile_of.clear()
+    l.masks.clear()
+    l.under.clear()
+    l.fresh.clear()
+    l.is_fresh.clear()
+}
+
+/// Forgets the ink, but stays in place.
+fn Layer.wipe(mut l: Layer) {
+    std.slice.fill(mut l.masks, 0)
+    for slot in 0..l.tile_of.len() { l.refresh(slot) }
+}
+
+@inline
+fn Layer.refresh(mut l: Layer, slot: u64) {
+    if !l.is_fresh[slot] {
+        l.is_fresh[slot] = true
+        l.fresh.push(slot.to_u16())
+    }
+}
+
+fn Layer.slot(mut l: Layer, canvas: Canvas, tile: u64) -> u64 {
+    let known = l.slot_of[tile]
+    if known != NO_SLOT { return known.to_u64() }
+    let slot = l.tile_of.len()
+    l.slot_of[tile] = slot.to_u16()
+    l.tile_of.push(tile.to_u16())
+    l.is_fresh.push(false)
+    lengthen(mut l.masks, (slot + 1) * TILE_PIXELS, 0)
+    append(mut l.under, canvas.pixels.view_of()[tile * TILE_PIXELS..(tile + 1) * TILE_PIXELS])
+    slot
+}
+
+/// Everything within `radius` of a piece of a line: the part of `a + t * d` with `t` from `from` to `to`.
+///
+/// The ends move as the pen does while `a` and `d` stay, so a sample next to the line gets the same
+/// answer in every frame.
+@derive(Copy)
+struct Capsule { ax: f32, ay: f32, dx: f32, dy: f32, from: f32, to: f32, radius: f32 }
+
+/// A convex shape: the points where `x * nx + y * ny <= c` for all four sides.
+@derive(Copy)
+struct Convex { nx: [f32; 4], ny: [f32; 4], c: [f32; 4], left: f32, top: f32, right: f32, bottom: f32 }
+
+/// The part of a disc that is past the end of one line, along `u`, and before the start of the next, along `v`: what
+/// a round joint adds on the outside of a bend.
+@derive(Copy)
+struct Wedge { x: f32, y: f32, ux: f32, uy: f32, vx: f32, vy: f32, radius: f32 }
+
+/// The points must go around the shape, in either direction. Two may be the same.
+fn Convex.around(xs: [f32; 4], ys: [f32; 4]) -> Convex {
+    let turn = 0.0f32
+    let shape = Convex { nx: [0.0; 4], ny: [0.0; 4], c: [1.0e9; 4], left: xs[0], top: ys[0], right: xs[0], bottom: ys[0] }
+    for i in 0..4 {
+        let j = (i + 1) % 4
+        turn += (xs[i] - xs[0]) * (ys[j] - ys[0]) - (xs[j] - xs[0]) * (ys[i] - ys[0])
+        shape.left = std.num.min(shape.left, xs[i])
+        shape.right = std.num.max(shape.right, xs[i])
+        shape.top = std.num.min(shape.top, ys[i])
+        shape.bottom = std.num.max(shape.bottom, ys[i])
+    }
+    for i in 0..4 {
+        let j = (i + 1) % 4
+        let dx = xs[j] - xs[i]
+        let dy = ys[j] - ys[i]
+        let length = (dx * dx + dy * dy).sqrt()
+        // Two points in the same place have no side between them.
+        if length < 1.0e-6 { continue }
+        let sign = if turn < 0.0 { -1.0 / length } else { 1.0 / length }
+        shape.nx[i] = dy * sign
+        shape.ny[i] = -dx * sign
+        shape.c[i] = shape.nx[i] * xs[i] + shape.ny[i] * ys[i]
+    }
+    shape
+}
+
+@inline
+priv fn clamp8(v: simd<f32, 8>, low: simd<f32, 8>, high: simd<f32, 8>) -> simd<f32, 8> {
+    let raised = std.simd.f32x8.select(v < low, low, v)
+    std.simd.f32x8.select(raised > high, high, raised)
+}
+
+/// How far eight points are outside a shape, or how far inside if negative. Outside corners it may say
+/// less than the real distance, never more.
+@inline
+priv fn Capsule.outside(s: Capsule, x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> {
+    let ux = x - std.simd.f32x8.splat(s.ax)
+    let uy = y - std.simd.f32x8.splat(s.ay)
+    let dx = std.simd.f32x8.splat(s.dx)
+    let dy = std.simd.f32x8.splat(s.dy)
+    let square = s.dx * s.dx + s.dy * s.dy
+    let inverse: f32 = if square > 0.0 { 1.0 / square } else { 0.0 }
+    let t = clamp8((ux * dx + uy * dy) * std.simd.f32x8.splat(inverse), std.simd.f32x8.splat(s.from), std.simd.f32x8.splat(s.to))
+    let ex = ux - t * dx
+    let ey = uy - t * dy
+    // Squared on both sides of the comparison would save the root, but this way both shapes work the same.
+    (ex * ex + ey * ey).sqrt() - std.simd.f32x8.splat(s.radius)
+}
+
+@inline
+priv fn Convex.outside(s: Convex, x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> {
+    let most = std.simd.f32x8.splat(-1.0e9)
+    for i in 0..4 {
+        let d = x * std.simd.f32x8.splat(s.nx[i]) + y * std.simd.f32x8.splat(s.ny[i]) - std.simd.f32x8.splat(s.c[i])
+        most = std.simd.f32x8.select(d > most, d, most)
+    }
+    most
+}
+
+@inline
+priv fn Wedge.outside(s: Wedge, x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> {
+    let px = x - std.simd.f32x8.splat(s.x)
+    let py = y - std.simd.f32x8.splat(s.y)
+    let a = std.simd.f32x8.splat(0.0) - (px * std.simd.f32x8.splat(s.ux) + py * std.simd.f32x8.splat(s.uy))
+    let b = px * std.simd.f32x8.splat(s.vx) + py * std.simd.f32x8.splat(s.vy)
+    let c = (px * px + py * py).sqrt() - std.simd.f32x8.splat(s.radius)
+    let ab = std.simd.f32x8.select(a > b, a, b)
+    std.simd.f32x8.select(ab > c, ab, c)
+}
+
+priv trait Shape {
+    fn distances(s: Self, x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8>
+    /// Left, top, right, bottom.
+    fn box(s: Self) -> (f32, f32, f32, f32)
+}
+
+impl Shape for Capsule {
+    @inline
+    fn distances(s: Capsule, x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> { s.outside(x, y) }
+    fn box(s: Capsule) -> (f32, f32, f32, f32) {
+        let (x0, y0) = (s.ax + s.from * s.dx, s.ay + s.from * s.dy)
+        let (x1, y1) = (s.ax + s.to * s.dx, s.ay + s.to * s.dy)
+        let r = s.radius
+        (std.num.min(x0, x1) - r, std.num.min(y0, y1) - r, std.num.max(x0, x1) + r, std.num.max(y0, y1) + r)
+    }
+}
+
+impl Shape for Convex {
+    @inline
+    fn distances(s: Convex, x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> { s.outside(x, y) }
+    fn box(s: Convex) -> (f32, f32, f32, f32) { (s.left, s.top, s.right, s.bottom) }
+}
+
+impl Shape for Wedge {
+    @inline
+    fn distances(s: Wedge, x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> { s.outside(x, y) }
+    fn box(s: Wedge) -> (f32, f32, f32, f32) { (s.x - s.radius, s.y - s.radius, s.x + s.radius, s.y + s.radius) }
+}
+
+/// Adds a shape to the ink.
+fn Layer.stamp<S: Shape + std.Copy>(mut l: Layer, canvas: Canvas, shape: S) {
+    let (left, top, right, bottom) = shape.box()
+    let area = l.area
+    // Conversions stop at zero, so what is left of the canvas or above it ends up at its edge.
+    let x0 = std.num.max((left - 0.5).to_u64(), area.left)
+    let y0 = std.num.max((top - 0.5).to_u64(), area.top)
+    let x1 = std.num.min((right + 1.5).to_u64(), area.right)
+    let y1 = std.num.min((bottom + 1.5).to_u64(), area.bottom)
+    if x0 >= x1 || y0 >= y1 { return }
+    let lanes = std.simd.f32x8.from_array([0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5])
+    let eight = std.simd.f32x8.splat(8.0)
+    let far = std.simd.f32x8.splat(HALF_PIXEL)
+    let deep = std.simd.f32x8.splat(-HALF_PIXEL)
+    for row in y0 / 16..(y1 + 15) / 16 {
+        for column in x0 / 16..(x1 + 15) / 16 {
+            let (tile_x, tile_y) = (column * 16, row * 16)
+            let middle = shape.distances(
+                std.simd.f32x8.splat(tile_x.to_f32() + 8.0), std.simd.f32x8.splat(tile_y.to_f32() + 8.0),
+            ).lane(0)
+            if middle > HALF_TILE { continue }
+            let slot = l.slot(canvas, row * COLUMNS + column)
+            // The columns of this tile that are inside the box, one bit each.
+            let skip = if x0 > tile_x { x0 - tile_x } else { 0 }
+            let keep = std.num.min(x1 - tile_x, 16)
+            let inside_box = (1u32 << keep.to_u32()) - (1u32 << skip.to_u32())
+            let from = std.num.max(y0, tile_y) - tile_y
+            let to = std.num.min(y1 - tile_y, 16)
+            let changed = false
+            let masks = l.masks.slice_mut(slot * TILE_PIXELS, (slot + 1) * TILE_PIXELS)
+            let xs: [f32] = l.sample_x
+            let ys: [f32] = l.sample_y
+            let near_x = std.simd.f32x8.splat(tile_x.to_f32()) + lanes
+            for y in from..to {
+                let middle_y = std.simd.f32x8.splat((tile_y + y).to_f32() + 0.5)
+                let a = shape.distances(near_x, middle_y)
+                let b = shape.distances(near_x + eight, middle_y)
+                let touched = ((a < far).bitmask() | (b < far).bitmask() << 8) & inside_box
+                if touched == 0 { continue }
+                if l.role == Role.Masked { touched &= l.cover.shown(tile_x, tile_y + y) }
+                let covered = ((a <= deep).bitmask() | (b <= deep).bitmask() << 8) & inside_box
+                let line = y * 16
+                let left_over = touched
+                while left_over != 0 {
+                    let x = left_over.trailing_zeros().to_u64()
+                    left_over &= left_over - 1
+                    let old = masks[line + x]
+                    if old == FULL { continue }
+                    let new = old
+                    if (covered >> x.to_u32()) & 1 == 1 {
+                        new = FULL
+                    } else {
+                        let px = std.simd.f32x8.splat((tile_x + x).to_f32() + 0.5)
+                        for i in 0..8 {
+                            let hit = shape.distances(
+                                px + std.simd.f32x8.load_slice(xs, i * 8), middle_y + std.simd.f32x8.load_slice(ys, i * 8),
+                            ) <= std.simd.f32x8.splat(0.0)
+                            new |= hit.bitmask().to_u64() << (i * 8)
+                        }
+                    }
+                    if new != old {
+                        masks[line + x] = new
+                        changed = true
+                    }
+                }
+            }
+            if changed { l.refresh(slot) }
+        }
+    }
+}
+
+/// `color` on top of `under`, as strong as `alpha` out of 255.
+@inline
+@overflow(wrap)
+fn blend(under: u32, color: u32, alpha: u32) -> u32 {
+    let rest = 255 - alpha
+    let rb = (color & 0xff00ff) * alpha + (under & 0xff00ff) * rest + 0x800080
+    let g = (color >> 8 & 0xff) * alpha + (under >> 8 & 0xff) * rest + 0x80
+    ((rb + (rb >> 8 & 0xff00ff)) >> 8 & 0xff00ff) | ((g + (g >> 8)) >> 8 & 0xff) << 8
+}
+
+@derive(Copy, Eq)
+enum Role {
+    /// The pen is all there is.
+    Free
+    /// The pen only shows inside the cover.
+    Masked
+    /// Pen and cover are one shape.
+    Filled
+}
+
+/// Brings the canvas up to date with the ink, and adds the tiles that changed to `dirty`.
+@overflow(wrap)
+fn Layer.paint(mut l: Layer, mut canvas: Canvas, color: u32, opacity: u32, mut dirty: Vec<u16>) {
+    for slot16 in l.fresh {
+        let slot = slot16.to_u64()
+        l.is_fresh[slot] = false
+        let tile = l.tile_of[slot].to_u64()
+        let (left, top) = (tile % COLUMNS * 16, tile / COLUMNS * 16)
+        let masks = l.masks.view_of()[slot * TILE_PIXELS..(slot + 1) * TILE_PIXELS]
+        let under = l.under.view_of()[slot * TILE_PIXELS..(slot + 1) * TILE_PIXELS]
+        let out = canvas.pixels.slice_mut(tile * TILE_PIXELS, (tile + 1) * TILE_PIXELS)
+        let changed = false
+        let cover = l.cover
+        let role = l.role
+        for i in 0..TILE_PIXELS {
+            let mask = masks[i]
+            let alpha = ((mask.popcount() * 255 + 32) >> 6).to_u32()
+            if role != Role.Free {
+                let x = (left + i % 16).to_i64() - cover.left
+                let y = (top + i / 16).to_i64() - cover.top
+                let inside = if x >= 0 && y >= 0 && x.to_u64() < cover.width && y.to_u64() < cover.height {
+                    cover.alpha[y.to_u64() * cover.width + x.to_u64()].to_u32()
+                } else {
+                    0
+                }
+                alpha = if role == Role.Masked {
+                    (alpha * inside + 127) / 255
+                } else {
+                    255 - ((255 - alpha) * (255 - inside) + 127) / 255
+                }
+                alpha = (alpha * opacity + 127) / 255
+            }
+            let new = blend(under[i], color, alpha)
+            if new != out[i] {
+                out[i] = new
+                changed = true
+            }
+        }
+        if changed { dirty.push(tile.to_u16()) }
+    }
+    l.fresh.clear()
+}

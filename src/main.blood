@@ -1,0 +1,131 @@
+namespace bloodink
+
+pub const FPS: u64 = 20
+
+priv const HOLD: u64 = 3 * FPS
+
+priv const USAGE: str = """
+    usage: bloodink DRAWINGS ANIMATIONS
+             makes a GIF and an MP4 of every SVG in one folder that has none in the other
+           bloodink frames DRAWING [EVERY]
+             writes frames to standard output, as 1200x630 RGBA: the finished drawing, then one in EVERY
+             of the animation and the last
+    """
+
+priv struct Stop { text: str, code: u8 }
+
+/// How many frames show the drawing being made: from nothing to everything.
+priv fn frame_count(duration: u64) -> u64 { (duration * FPS + 999) / 1000 + 1 }
+
+priv fn open_drawing(path: str) -> Player needs { std.sys.Fs } fails { Stop, std.sys.IoError } {
+    let data = std.sys.Fs.read(path)?
+    let drawing = Drawing.parse(data) catch {
+        Unsupported { why } => { fail Stop { text: "$path: cannot draw $why", code: 1 } },
+    }
+    Player.new(move drawing)
+}
+
+priv fn write_frames(path: str, every: u64) needs { std.sys.Fs, std.sys.Stdio } fails { Stop, std.sys.IoError } {
+    let player = open_drawing(path)?
+    let row = std.Vec.filled(WIDTH * 4, 255u8)
+    let out = std.io.StdoutWriter.with_capacity(1 << 16)
+    player.finish()
+    let count = frame_count(player.drawing.duration)
+    for frame in 0..=count {
+        if frame == 1 { player.restart() }
+        if frame > 0 { player.seek((frame - 1) * 1000 / FPS) }
+        if frame % every != 0 && frame != count { continue }
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                let c = player.canvas.pixels[(y / 16 * COLUMNS + x / 16) * TILE_PIXELS + y % 16 * 16 + x % 16]
+                row[x * 4] = (c >> 16).to_u8()
+                row[x * 4 + 1] = (c >> 8).to_u8()
+                row[x * 4 + 2] = c.to_u8()
+            }
+            out.write_bytes(row)?
+        }
+    }
+    out.finish()?
+}
+
+/// Draws a drawing into both encoders at once: the finished drawing first, for apps that show a single frame,
+/// then the animation, and then the finished drawing for a while.
+pub fn animate(mut player: Player) -> (std.bytes.Bytes, std.bytes.Bytes) {
+    player.finish()
+    let gif = Gif.new(player.drawing, player.canvas)
+    let video = Video.new()
+    video.first(player.canvas)
+    let dirty: Vec<u16> = []
+    let count = frame_count(player.drawing.duration)
+    for frame in 0..count {
+        if frame == 0 {
+            // Both the emptying of the board and the first strokes show in this frame.
+            player.restart()
+            dirty = player.dirty.clone()
+        } else {
+            dirty.clear()
+        }
+        player.seek(frame * 1000 / FPS)
+        dirty.append_copy(player.dirty)
+        dirty.sort()
+        dirty.dedup()
+        gif.next(player.canvas, dirty)
+        if frame + 1 == count {
+            dirty.append_copy(video.unfinished())
+            dirty.sort()
+            dirty.dedup()
+        }
+        video.next(player.canvas, dirty)
+    }
+    gif.hold(HOLD)
+    gif.finish()
+    for _ in 0..HOLD { video.next(player.canvas, []) }
+    (std.mem.replace(mut gif.out, std.bytes.Bytes.new()), video.to_mp4())
+}
+
+priv fn animate_folder(from: str, to: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Stop, std.sys.IoError } {
+    let missing: Vec<str> = []
+    for entry in std.sys.Fs.list(from)? {
+        if !entry.name.ends_with(".svg") { continue }
+        let name = entry.name[0..entry.name.len() - 4].clone()
+        if !std.sys.Fs.exists(std.path.join(to, "$name.gif"))? { missing.push(move name) }
+    }
+    if missing.is_empty() { return }
+    missing.sort()
+    std.sys.Stdio.write_out("animations: ${missing.len()} to make\n")?
+    let start = std.sys.Clock.now()
+    for name in missing {
+        let player = open_drawing(std.path.join(from, "$name.svg"))?
+        let (gif, mp4) = animate(mut player)
+        // The GIF last: once it is there, both are.
+        std.sys.Fs.write_atomic(std.path.join(to, "$name.mp4"), mp4)?
+        std.sys.Fs.write_atomic(std.path.join(to, "$name.gif"), gif)?
+    }
+    let ms = (std.sys.Clock.now() - start) / 1_000_000
+    std.sys.Stdio.write_out("animations: done in $ms ms\n")?
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let args = std.os.args()
+    try {
+        if args.len() >= 2 && args[0] == "frames" {
+            let every = if args.len() == 3 { std.num.parse_u64(args[2]) ?? 0 } else { 1 }
+            if every == 0 || args.len() > 3 { fail Stop { text: USAGE.clone(), code: 2 } }
+            write_frames(args[1], every)?
+        } else if args.len() == 2 {
+            animate_folder(args[0], args[1])?
+        } else {
+            fail Stop { text: USAGE.clone(), code: 2 }
+        }
+        0
+    } catch {
+        Stop { text, code } => {
+            std.sys.Stdio.eprintln(text)
+            code
+        },
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("input or output failed ($path)")
+            1
+        },
+    }
+}
