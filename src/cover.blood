@@ -67,14 +67,39 @@ pub fn Cover.fill(mut c: Cover, t: Trail) {
 fn Cover.shown(c: Cover, x: u64, y: u64) -> u32 {
     let row = y.to_i64() - c.top
     if row < 0 || row.to_u64() >= c.height { return 0 }
-    let bits = 0u32
     let first = x.to_i64() - c.left
     let line = c.alpha.view_of()[row.to_u64() * c.width..(row.to_u64() + 1) * c.width]
+    if first >= 0 && first.to_u64() + 16 <= line.len() {
+        return (std.simd.u8x16.load_slice(line, first.to_u64()) > std.simd.u8x16.splat(0)).bitmask()
+    }
+    let bits = 0u32
     for i in 0..16 {
         let at = first + i.to_i64()
         if at >= 0 && at.to_u64() < line.len() && line[at.to_u64()] != 0 { bits |= 1u32 << i.to_u32() }
     }
     bits
+}
+
+/// Combines the cover with a pen's ink in the tile at (`left`, `top`): the ink only shows inside the cover, or both are
+/// one shape.
+@overflow(wrap)
+fn Cover.apply(c: Cover, mut alphas: [u32; 256], left: u64, top: u64, masked: bool, opacity: u32) {
+    for y in 0..16 {
+        let inside = [0u32; 16]
+        let row = (top + y).to_i64() - c.top
+        if row >= 0 && row.to_u64() < c.height {
+            let line = c.alpha.view_of()[row.to_u64() * c.width..(row.to_u64() + 1) * c.width]
+            for x in 0..16 {
+                let at = (left + x).to_i64() - c.left
+                if at >= 0 && at.to_u64() < line.len() { inside[x] = line[at.to_u64()].to_u32() }
+            }
+        }
+        for x in 0..16 {
+            let pen = alphas[y * 16 + x]
+            let both = if masked { (pen * inside[x] + 127) / 255 } else { 255 - ((255 - pen) * (255 - inside[x]) + 127) / 255 }
+            alphas[y * 16 + x] = (both * opacity + 127) / 255
+        }
+    }
 }
 
 /// Adds one edge: in every row it crosses, the pixels on its right gain the height it spans there, and

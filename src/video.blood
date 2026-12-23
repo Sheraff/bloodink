@@ -37,8 +37,8 @@ priv const ORDER: [u8; 16] = [0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 
 
 pub struct Video {
     /// What a decoder has on its screen, block by block, and what it saw in the first frame.
-    priv now: Vec<u8>
-    priv finished: Vec<u8>
+    priv now: Tiles<u8>
+    priv finished: Tiles<u8>
     /// How many coefficients each 4 by 4 block of this frame has: 16 of luma, four of each chroma.
     priv counts: Vec<u8>
     /// How each 4 by 4 block of the first frame is predicted, or `NOT_SMALL`.
@@ -56,11 +56,13 @@ pub struct Video {
 }
 
 pub fn Video.new() -> Video {
+    let white = [235u8; 384]
+    for i in CB..BLOCK_BYTES { white[i] = 128 }
     Video {
-        now: std.Vec.filled(TILES * BLOCK_BYTES, 0u8)
-        finished: []
+        now: Tiles.new(white)
+        finished: Tiles.new(white)
         counts: std.Vec.filled(TILES * COUNTS, 0u8)
-        modes: std.Vec.filled(TILES * 16, 0u8)
+        modes: std.Vec.filled(TILES * 16, AVERAGE)
         bits: BitWriter.new()
         source: std.Vec.filled(BLOCK_BYTES, 0u8)
         guess: std.Vec.filled(BLOCK_BYTES, 0u8)
@@ -217,12 +219,27 @@ priv fn clip(v: i32) -> u8 { if v < 0 { 0 } else if v > 255 { 255 } else { v.to_
 priv fn distance(a: [u8], b: [u8], at: u64, stride: u64, width: u64) -> u32 {
     let sum = 0u32
     for y in 0..width {
-        for i in at + y * stride..at + y * stride + width {
-            let d = a[i].to_i32() - b[i].to_i32()
+        let from = at + y * stride
+        let p = a[from..from + width]
+        let q = b[from..from + width]
+        for x in 0..width {
+            let d = p[x].to_i32() - q[x].to_i32()
             sum += (d * d).to_u32()
         }
     }
     sum
+}
+
+/// What has to be added to `b` to get `a`, in the 4 by 4 samples at `at`.
+@inline
+@overflow(wrap)
+fn subtract(a: [u8], b: [u8], at: u64, stride: u64, mut out: [i32; 16]) {
+    for y in 0..4 {
+        let from = at + y * stride
+        let p = a[from..from + 4]
+        let q = b[from..from + 4]
+        for x in 0..4 { out[y * 4 + x] = p[x].to_i32() - q[x].to_i32() }
+    }
 }
 
 /// Where in the lists above a 4 by 4 block of chroma starts, and its rows.
@@ -235,9 +252,7 @@ priv fn chroma_corner(plane: u64, part: u64) -> u64 { CB + plane * 64 + part / 2
 @overflow(wrap)
 priv fn code_block(source: [u8], guess: [u8], at: u64, stride: u64, q: Quantizer, mut levels: [i32], average: bool) -> i32 {
     let b = [0i32; 16]
-    for y in 0..4 {
-        for x in 0..4 { b[y * 4 + x] = source[at + y * stride + x].to_i32() - guess[at + y * stride + x].to_i32() }
-    }
+    subtract(source, guess, at, stride, mut b)
     forward(mut b)
     let first = b[0]
     if average { b[0] = 0 }
@@ -264,7 +279,9 @@ priv fn rebuild(guess: [u8], at: u64, stride: u64, q: Quantizer, levels: [i32], 
     }
     if any != 0 { inverse(mut b) }
     for y in 0..4 {
-        for x in 0..4 { out[at + y * stride + x] = clip(guess[at + y * stride + x].to_i32() + b[y * 4 + x]) }
+        let from = at + y * stride
+        let was = guess[from..from + 4]
+        for x in 0..4 { out[from + x] = clip(was[x].to_i32() + b[y * 4 + x]) }
     }
 }
 
@@ -286,7 +303,6 @@ fn Video.code_chroma(mut v: Video, tile: u64, scale: u64) -> u32 {
     let q = v.quantizers[scale]
     let averages = false
     let details = false
-    let start = tile * BLOCK_BYTES
     for plane in 0..2 {
         let d = [0i32; 4]
         for part in 0..4 {
@@ -308,10 +324,8 @@ fn Video.code_chroma(mut v: Video, tile: u64, scale: u64) -> u32 {
         for part in 0..4 {
             let to = CB + plane * 64 + part * 16
             let average = (sums[part] * q.multiply[0]) >> 1
-            rebuild(
-                v.guess, chroma_corner(plane, part), 8, q, v.levels.view_of()[to..to + 16], .Some(average),
-                mut v.now.items.slice_mut(start, start + BLOCK_BYTES),
-            )
+            let out = v.now.edit(tile)
+            rebuild(v.guess, chroma_corner(plane, part), 8, q, v.levels.view_of()[to..to + 16], .Some(average), mut out)
         }
     }
     if details { 2 } else if averages { 1 } else { 0 }
@@ -383,9 +397,14 @@ fn Video.write_levels(mut v: Video, tile: u64, luma: u32, chroma: u32, separate:
 pub fn Video.first(mut v: Video, canvas: Canvas) {
     v.start_frame()
     for tile in 0..TILES {
-        let pixels = canvas.pixels.view_of()[tile * TILE_PIXELS..(tile + 1) * TILE_PIXELS]
+        let blank = canvas.pixels.is_blank(tile)
+        if blank && v.is_blank_around(tile) {
+            v.code_blank(tile)
+            continue
+        }
+        let pixels = canvas.pixels.view(tile)
         convert(pixels, mut v.source.items.slice_mut(0, BLOCK_BYTES))
-        v.code_from_neighbours(tile, 0, pixels.all { c => c == PAPER })
+        v.code_from_neighbours(tile, 0, blank || pixels.all({ c => c == PAPER }))
     }
     v.end_frame()
     v.finished = v.now.clone()
@@ -402,13 +421,14 @@ pub fn Video.next(mut v: Video, canvas: Canvas, dirty: [u16]) {
         let tile = tile16.to_u64()
         skipped += (tile - at).to_u32()
         at = tile + 1
-        let pixels = canvas.pixels.view_of()[tile * TILE_PIXELS..(tile + 1) * TILE_PIXELS]
+        let pixels = canvas.pixels.view(tile)
+        let white = canvas.pixels.is_blank(tile) || pixels.all({ c => c == PAPER })
+        if white && v.is_white(tile) {
+            skipped += 1
+            continue
+        }
         convert(pixels, mut v.source.items.slice_mut(0, BLOCK_BYTES))
-        if pixels.all({ c => c == PAPER }) {
-            if v.is_white(tile) {
-                skipped += 1
-                continue
-            }
+        if white {
             v.bits.unsigned(skipped)
             skipped = 0
             v.code_from_neighbours(tile, 5, true)
@@ -423,33 +443,49 @@ pub fn Video.next(mut v: Video, canvas: Canvas, dirty: [u16]) {
     v.end_frame()
 }
 
+/// Whether a block can be told to look like its neighbours, which are blank.
+priv fn Video.is_blank_around(v: Video, tile: u64) -> bool {
+    tile > 0 && (tile % COLUMNS == 0 || v.now.is_blank(tile - 1)) && (tile < COLUMNS || v.now.is_blank(tile - COLUMNS))
+}
+
+/// Codes a white block among white blocks: the average of its neighbours, with nothing to add.
+priv fn Video.code_blank(mut v: Video, tile: u64) {
+    v.bits.unsigned(3)
+    v.bits.unsigned(0)
+    v.write_scale(FIRST)
+    let near = v.nearby(tile, 0, 4, 0, 0)
+    let _ = v.bits.block([0i32; 16], near)
+}
+
 /// Whether a block is as good as white on the screen.
 fn Video.is_white(v: Video, tile: u64) -> bool {
-    let block = v.now.view_of()[tile * BLOCK_BYTES..(tile + 1) * BLOCK_BYTES]
+    if v.now.is_blank(tile) { return true }
+    let block = v.now.view(tile)
     for i in 0..CB { if block[i] < 234 || block[i] > 236 { return false } }
     for i in CB..BLOCK_BYTES { if block[i] < 127 || block[i] > 129 { return false } }
     true
 }
 
-/// The tiles that do not look like the first frame yet, though the drawing is finished.
-pub fn Video.unfinished(v: Video) -> Vec<u16> {
-    let out: Vec<u16> = []
+/// Adds the tiles that do not look like the first frame yet, though the drawing is finished.
+pub fn Video.unfinished(v: Video, mut out: Vec<u16>) {
     for tile in 0..TILES {
-        let from = tile * BLOCK_BYTES
-        if !v.now.view_of()[from..from + BLOCK_BYTES].eq(v.finished.view_of()[from..from + BLOCK_BYTES]) { out.push(tile.to_u16()) }
+        if v.now.is_blank(tile) && v.finished.is_blank(tile) { continue }
+        if !v.now.view(tile).eq(v.finished.view(tile)) { out.push(tile.to_u16()) }
     }
-    out
 }
 
 /// Codes a block as what is there already, or what was there in the first frame, plus a difference. Returns
 /// false, and writes nothing, if a decoder can leave it as it is.
 priv fn Video.code_from_references(mut v: Video, tile: u64, skipped: u32) -> bool {
-    let start = tile * BLOCK_BYTES
     let two = v.sizes.len() > 1
     let refs = [0u32; 4]
-    std.slice.copy_from(mut v.guess.items.slice_mut(0, BLOCK_BYTES), v.now.view_of()[start..start + BLOCK_BYTES])
+    {
+        let now = v.now.view(tile)
+        let guess = v.guess.items.slice_mut(0, BLOCK_BYTES)
+        let _ = std.slice.copy_from(mut guess, now)
+    }
     if two {
-        let finished = v.finished.view_of()[start..start + BLOCK_BYTES]
+        let finished = v.finished.view(tile)
         for part in 0..4 {
             let luma = part / 2 * 128 + part % 2 * 8
             let same = distance(v.source, v.guess, luma, 16, 8)
@@ -478,7 +514,8 @@ priv fn Video.code_from_references(mut v: Video, tile: u64, skipped: u32) -> boo
         let levels = v.levels.items.slice_mut(part * 16, part * 16 + 16)
         code_block(v.source, v.guess, corner, 16, v.quantizers[NEXT], mut levels, false)
         if any_level(levels) { luma |= 1u32 << (i / 4).to_u32() }
-        rebuild(v.guess, corner, 16, v.quantizers[NEXT], levels, .None, mut v.now.items.slice_mut(start, start + BLOCK_BYTES))
+        let out = v.now.edit(tile)
+        rebuild(v.guess, corner, 16, v.quantizers[NEXT], levels, .None, mut out)
     }
     let chroma = v.code_chroma(tile, NEXT)
     let together = refs[0] == refs[1] && refs[0] == refs[2] && refs[0] == refs[3]

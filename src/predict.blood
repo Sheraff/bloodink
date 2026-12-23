@@ -4,7 +4,7 @@ namespace bloodink
 /// What one more bit is worth, in the units of `effort`.
 priv const BIT: i32 = 3
 /// The mode that stands in for "some other kind of block": an average.
-priv const AVERAGE: u8 = 2
+const AVERAGE: u8 = 2
 
 /// The samples around a 4 by 4 block, from its bottom left corner, up, over the corner, and to the right: four on the
 /// left, one, and eight above.
@@ -12,27 +12,29 @@ priv struct Edge { at: [i32; 13], left: bool, above: bool }
 
 priv fn Video.edge(v: Video, tile: u64, x: u64, y: u64) -> Edge {
     let e = Edge { at: [0; 13], left: x > 0 || tile % COLUMNS > 0, above: y > 0 || tile >= COLUMNS }
-    let own = tile * BLOCK_BYTES
-    // Where the sample left of the block is, in its first row, and the sample above it, in its first column.
-    let left = if x > 0 { own + y * 64 + x * 4 - 1 } else { own - (if e.left { BLOCK_BYTES } else { 0 }) + y * 64 + 15 }
-    let above = if y > 0 { own + (y * 4 - 1) * 16 + x * 4 } else { own - (if e.above { COLUMNS * BLOCK_BYTES } else { 0 }) + 240 + x * 4 }
+    let own = v.now.view(tile)
+    let left = if x > 0 || !e.left { own } else { v.now.view(tile - 1) }
+    let above = if y > 0 || !e.above { own } else { v.now.view(tile - COLUMNS) }
+    // The column of the samples on the left, and where the row above starts.
+    let side = if x > 0 { x * 4 - 1 } else { 15 }
+    let row = (if y > 0 { y * 4 - 1 } else { 15 }) * 16
     if e.left {
-        for i in 0..4 { e.at[3 - i] = v.now[left + i * 16].to_i32() }
+        for i in 0..4 { e.at[3 - i] = left[(y * 4 + i) * 16 + side].to_i32() }
     }
     if e.above {
-        for i in 0..4 { e.at[5 + i] = v.now[above + i].to_i32() }
+        for i in 0..4 { e.at[5 + i] = above[row + x * 4 + i].to_i32() }
         // The next four belong to a block that may come later.
         let known = if y == 0 { x < 3 || tile % COLUMNS < COLUMNS - 1 } else { x != 3 && !(x == 1 && y != 2) }
-        let next = if y == 0 && x == 3 { above + BLOCK_BYTES - 12 } else { above + 4 }
-        for i in 0..4 { e.at[9 + i] = if known { v.now[next + i].to_i32() } else { e.at[8] } }
+        let (next, from) = if y == 0 && x == 3 && known { (v.now.view(tile - COLUMNS + 1), row) } else { (above, row + (x * 4 + 4) % 16) }
+        for i in 0..4 { e.at[9 + i] = if known { next[from + i].to_i32() } else { e.at[8] } }
     }
     if e.left && e.above {
         e.at[4] = if x > 0 {
-            v.now[above - 1].to_i32()
+            above[row + x * 4 - 1].to_i32()
         } else if y > 0 {
-            v.now[left - 16].to_i32()
+            left[row + 15].to_i32()
         } else {
-            v.now[own - (COLUMNS + 1) * BLOCK_BYTES + 255].to_i32()
+            v.now.view(tile - COLUMNS - 1)[255].to_i32()
         }
     }
     e
@@ -118,7 +120,10 @@ fn Video.code_from_neighbours(mut v: Video, tile: u64, kind: u32, white: bool) {
         // Nothing to add, as with nearly all paper.
         std.slice.fill(mut v.modes.items.slice_mut(modes, modes + 16), AVERAGE)
         std.slice.fill(mut v.levels, 0)
-        std.slice.copy_from(mut v.now.items.slice_mut(tile * BLOCK_BYTES, (tile + 1) * BLOCK_BYTES), v.guess)
+        if !(white && v.now.is_blank(tile)) {
+            let out = v.now.edit(tile)
+            std.slice.copy_from(mut out, v.guess)
+        }
         v.bits.unsigned(kind + 1 + whole)
         v.bits.unsigned(tint)
         v.write_scale(if kind == 0 { FIRST } else { NEXT })
@@ -193,33 +198,35 @@ priv fn Video.predict_whole(mut v: Video, tile: u64) -> (u32, i32) {
 priv fn Video.block_effort(v: Video, part: u64) -> i32 {
     let at = part / 4 * 64 + part % 4 * 4
     let b = [0i32; 16]
-    for y in 0..4 {
-        for x in 0..4 { b[y * 4 + x] = v.source[at + y * 16 + x].to_i32() - v.guess[at + y * 16 + x].to_i32() }
-    }
+    subtract(v.source, v.guess, at, 16, mut b)
     effort(mut b)
 }
 
 priv fn Video.guess_whole(mut v: Video, tile: u64, mode: u32) {
-    let own = tile * BLOCK_BYTES
     let has_left = tile % COLUMNS > 0
     let has_above = tile >= COLUMNS
-    let left = if has_left { own - BLOCK_BYTES + 15 } else { 0 }
-    let above = if has_above { own - COLUMNS * BLOCK_BYTES + 240 } else { 0 }
+    let left = v.now.view(if has_left { tile - 1 } else { tile })
+    let above = v.now.view(if has_above { tile - COLUMNS } else { tile })[240..256]
+    let guess = v.guess.items.slice_mut(0, CB)
+    if mode == 0 {
+        for y in 0..16 { std.slice.copy_from(mut guess[y * 16..y * 16 + 16], above) }
+        return
+    }
+    if mode == 1 {
+        for y in 0..16 { std.slice.fill(mut guess[y * 16..y * 16 + 16], left[y * 16 + 15]) }
+        return
+    }
     let average: u8 = 128
     if has_left || has_above {
         let sum = 0u32
         let count: u32 = if has_left && has_above { 32 } else { 16 }
         for i in 0..16 {
-            if has_left { sum += v.now[left + i * 16].to_u32() }
-            if has_above { sum += v.now[above + i].to_u32() }
+            if has_left { sum += left[i * 16 + 15].to_u32() }
+            if has_above { sum += above[i].to_u32() }
         }
         average = ((sum + count / 2) / count).to_u8()
     }
-    for y in 0..16 {
-        for x in 0..16 {
-            v.guess[y * 16 + x] = if mode == 0 { v.now[above + x] } else if mode == 1 { v.now[left + y * 16] } else { average }
-        }
-    }
+    std.slice.fill(mut guess, average)
 }
 
 /// Fills in the best prediction for chroma, and returns it with its cost: 0 is the average, 1 is right, 2 is down.
@@ -239,19 +246,29 @@ priv fn Video.predict_chroma(mut v: Video, tile: u64) -> (u32, u32) {
 }
 
 priv fn Video.guess_chroma(mut v: Video, tile: u64, mode: u32) {
-    let own = tile * BLOCK_BYTES
     let has_left = tile % COLUMNS > 0
     let has_above = tile >= COLUMNS
+    let left_block = v.now.view(if has_left { tile - 1 } else { tile })
+    let above_block = v.now.view(if has_above { tile - COLUMNS } else { tile })
     for plane in 0..2 {
         let corner = CB + plane * 64
-        let left = if has_left { own - BLOCK_BYTES + corner + 7 } else { 0 }
-        let above = if has_above { own - COLUMNS * BLOCK_BYTES + corner + 56 } else { 0 }
+        let left = left_block[corner..corner + 64]
+        let above = above_block[corner + 56..corner + 64]
+        let guess = v.guess.items.slice_mut(corner, corner + 64)
+        if mode == 1 {
+            for y in 0..8 { std.slice.fill(mut guess[y * 8..y * 8 + 8], left[y * 8 + 7]) }
+            continue
+        }
+        if mode == 2 {
+            for y in 0..8 { std.slice.copy_from(mut guess[y * 8..y * 8 + 8], above) }
+            continue
+        }
         for part in 0..4 {
             let (px, py) = (part % 2 * 4, part / 2 * 4)
             let (a, b) = (0u32, 0u32)
             for i in 0..4 {
-                if has_left { a += v.now[left + (py + i) * 8].to_u32() }
-                if has_above { b += v.now[above + px + i].to_u32() }
+                if has_left { a += left[(py + i) * 8 + 7].to_u32() }
+                if has_above { b += above[px + i].to_u32() }
             }
             // Off the diagonal, only the side that touches the part counts.
             let average = if has_left && has_above && (part == 0 || part == 3) {
@@ -263,17 +280,7 @@ priv fn Video.guess_chroma(mut v: Video, tile: u64, mode: u32) {
             } else {
                 128
             }
-            for y in py..py + 4 {
-                for x in px..px + 4 {
-                    v.guess[corner + y * 8 + x] = if mode == 0 {
-                        average.to_u8()
-                    } else if mode == 1 {
-                        v.now[left + y * 8]
-                    } else {
-                        v.now[above + x]
-                    }
-                }
-            }
+            for y in py..py + 4 { std.slice.fill(mut guess[y * 8 + px..y * 8 + px + 4], average.to_u8()) }
         }
     }
 }
@@ -281,7 +288,6 @@ priv fn Video.guess_chroma(mut v: Video, tile: u64, mode: u32) {
 /// Codes luma as sixteen blocks that are predicted from each other, and returns the cost. Gives up at `limit`.
 priv fn Video.code_small(mut v: Video, tile: u64, limit: i32) -> i32 {
     let cost = 24 * BIT
-    let start = tile * BLOCK_BYTES
     for i in 0..16 {
         let part = ORDER[i].to_u64()
         let (bx, by) = (part % 4, part / 4)
@@ -306,21 +312,21 @@ priv fn Video.code_small(mut v: Video, tile: u64, limit: i32) -> i32 {
         if cost >= limit { return cost }
         let levels = v.levels.items.slice_mut(part * 16, part * 16 + 16)
         code_block(v.source, v.guess, corner, 16, v.quantizers[FIRST], mut levels, false)
-        rebuild(v.guess, corner, 16, v.quantizers[FIRST], levels, .None, mut v.now.items.slice_mut(start, start + BLOCK_BYTES))
+        let out = v.now.edit(tile)
+        rebuild(v.guess, corner, 16, v.quantizers[FIRST], levels, .None, mut out)
     }
     cost
 }
 
 priv fn Video.guess_small(mut v: Video, e: Edge, mode: u64, corner: u64) {
+    let guess = v.guess.items.slice_mut(corner, corner + 52)
     if mode == 2 {
         let average = clip(e.sample(2, 0, 0))
-        for y in 0..4 {
-            for x in 0..4 { v.guess[corner + y * 16 + x] = average }
-        }
+        for y in 0..4 { std.slice.fill(mut guess[y * 16..y * 16 + 4], average) }
         return
     }
     for y in 0..4 {
-        for x in 0..4 { v.guess[corner + y * 16 + x] = clip(e.sample(mode, x, y)) }
+        for x in 0..4 { guess[y * 16 + x] = clip(e.sample(mode, x, y)) }
     }
 }
 
@@ -328,7 +334,6 @@ priv fn Video.guess_small(mut v: Video, e: Edge, mode: u64, corner: u64) {
 /// parts need anything but averages.
 priv fn Video.code_whole(mut v: Video, tile: u64, scale: u64) -> bool {
     let q = v.quantizers[scale]
-    let start = tile * BLOCK_BYTES
     let averages = [0i32; 16]
     let details = false
     for part in 0..16 {
@@ -342,10 +347,8 @@ priv fn Video.code_whole(mut v: Video, tile: u64, scale: u64) -> bool {
     hadamard(mut averages)
     for part in 0..16 {
         let average = (averages[part] * q.multiply[0] + 2) >> 2
-        rebuild(
-            v.guess, part / 4 * 64 + part % 4 * 4, 16, q, v.levels.view_of()[part * 16..part * 16 + 16], .Some(average),
-            mut v.now.items.slice_mut(start, start + BLOCK_BYTES),
-        )
+        let out = v.now.edit(tile)
+        rebuild(v.guess, part / 4 * 64 + part % 4 * 4, 16, q, v.levels.view_of()[part * 16..part * 16 + 16], .Some(average), mut out)
     }
     details
 }

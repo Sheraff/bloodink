@@ -15,13 +15,15 @@ priv fn refusal(body: str) -> str {
 }
 
 priv fn pixel(p: Player, x: u64, y: u64) -> u32 {
-    p.canvas.pixels[(y / 16 * COLUMNS + x / 16) * TILE_PIXELS + y % 16 * 16 + x % 16]
+    p.canvas.pixels.view(y / 16 * COLUMNS + x / 16)[y % 16 * 16 + x % 16]
 }
 
 /// How dark the canvas is, in fully black pixels.
 priv fn ink_of(p: Player) -> f64 {
     let sum = 0u64
-    for c in p.canvas.pixels { sum += (255 - (c & 0xff)).to_u64() }
+    for tile in 0..TILES {
+        for c in p.canvas.pixels.view(tile) { sum += (255 - (c & 0xff)).to_u64() }
+    }
     sum.to_f64() / 255.0
 }
 
@@ -214,8 +216,8 @@ priv fn check_steps(mut random: Dice) fails { Unsupported, BadPath } {
     }
     steps.finish()
     let different = 0u64
-    for i in 0..whole.canvas.pixels.len() {
-        if whole.canvas.pixels[i] != steps.canvas.pixels[i] { different += 1 }
+    for tile in 0..TILES {
+        if !whole.canvas.pixels.view(tile).eq(steps.canvas.pixels.view(tile)) { different += 1 }
     }
     assert different == 0
 }

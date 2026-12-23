@@ -44,13 +44,8 @@ pub fn Player.restart(mut p: Player) {
     p.dirty.clear()
     p.next = 0
     p.started = false
-    for tile in 0..TILES {
-        let pixels = p.canvas.pixels.slice_mut(tile * TILE_PIXELS, (tile + 1) * TILE_PIXELS)
-        if !(pixels.all { c => c == PAPER }) {
-            std.slice.fill(mut pixels, PAPER)
-            p.dirty.push(tile.to_u16())
-        }
-    }
+    p.canvas.pixels.used(mut p.dirty)
+    p.canvas.pixels.clear()
 }
 
 pub fn Player.finish(mut p: Player) { p.seek(p.drawing.duration) }
@@ -166,13 +161,13 @@ priv fn Player.end(mut p: Player, i: u64, to: f64) {
     let part = std.num.clamp((to - t.lengths[i - 1]) / (t.lengths[i] - t.lengths[i - 1]), 0.0, 1.0).to_f32()
     p.layer.stamp(p.canvas, Capsule {
         ax: t.xs[i - 1], ay: t.ys[i - 1], dx: t.xs[i] - t.xs[i - 1], dy: t.ys[i] - t.ys[i - 1], from: part, to: part, radius: p.radius
-    })
+    }.ready())
 }
 
 priv fn Player.dot(mut p: Player, i: u64) {
     p.layer.stamp(p.canvas, Capsule {
         ax: p.trail.xs[i], ay: p.trail.ys[i], dx: 0.0, dy: 0.0, from: 0.0, to: 0.0, radius: p.radius
-    })
+    }.ready())
 }
 
 /// Draws the line to point `i` from the one before it, between two parts of its length.
@@ -181,7 +176,7 @@ priv fn Player.piece(mut p: Player, i: u64, from: f32, to: f32) {
     let (ax, ay) = (t.xs[i - 1], t.ys[i - 1])
     let (dx, dy) = (t.xs[i] - ax, t.ys[i] - ay)
     if p.plain {
-        p.layer.stamp(p.canvas, Capsule { ax, ay, dx, dy, from, to, radius: p.radius })
+        p.layer.stamp(p.canvas, Capsule { ax, ay, dx, dy, from, to, radius: p.radius }.ready())
         return
     }
     if to <= from { return }

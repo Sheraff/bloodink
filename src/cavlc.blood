@@ -16,11 +16,11 @@ pub fn BitWriter.new() -> BitWriter { BitWriter { bytes: std.bytes.Bytes.new(), 
 pub fn BitWriter.put(mut w: BitWriter, value: u32, count: u64) {
     w.held = w.held << count | value.to_u64()
     w.count += count
-    while w.count >= 8 {
-        w.count -= 8
-        w.bytes.push_byte((w.held >> w.count).to_u8())
+    if w.count >= 32 {
+        w.count -= 32
+        w.bytes.push_u32_be((w.held >> w.count).to_u32())
+        w.held &= (1 << w.count) - 1
     }
-    w.held &= (1 << w.count) - 1
 }
 
 /// Exp-Golomb code: small numbers are short.
@@ -37,7 +37,12 @@ pub fn BitWriter.signed(mut w: BitWriter, value: i32) {
 /// Ends the unit with a one and fills the last byte.
 pub fn BitWriter.finish(mut w: BitWriter) {
     w.put(1, 1)
-    if w.count > 0 { w.put(0, 8 - w.count) }
+    w.put(0, (8 - w.count % 8) % 8)
+    while w.count > 0 {
+        w.count -= 8
+        w.bytes.push_byte((w.held >> w.count).to_u8())
+    }
+    w.held = 0
 }
 
 priv fn BitWriter.code(mut w: BitWriter, entry: u16) { w.put((entry >> 8).to_u32(), (entry & 0xff).to_u64()) }

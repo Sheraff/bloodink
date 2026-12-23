@@ -17,16 +17,15 @@ priv struct Stop { text: str, code: u8 }
 /// How many frames show the drawing being made: from nothing to everything.
 priv fn frame_count(duration: u64) -> u64 { (duration * FPS + 999) / 1000 + 1 }
 
-priv fn open_drawing(path: str) -> Player needs { std.sys.Fs } fails { Stop, std.sys.IoError } {
+priv fn read_drawing(path: str) -> Drawing needs { std.sys.Fs } fails { Stop, std.sys.IoError } {
     let data = std.sys.Fs.read(path)?
-    let drawing = Drawing.parse(data) catch {
+    Drawing.parse(data) catch {
         Unsupported { why } => { fail Stop { text: "$path: cannot draw $why", code: 1 } },
     }
-    Player.new(move drawing)
 }
 
 priv fn write_frames(path: str, every: u64) needs { std.sys.Fs, std.sys.Stdio } fails { Stop, std.sys.IoError } {
-    let player = open_drawing(path)?
+    let player = Player.new(read_drawing(path)?)
     let row = std.Vec.filled(WIDTH * 4, 255u8)
     let out = std.io.StdoutWriter.with_capacity(1 << 16)
     player.finish()
@@ -37,7 +36,7 @@ priv fn write_frames(path: str, every: u64) needs { std.sys.Fs, std.sys.Stdio } 
         if frame % every != 0 && frame != count { continue }
         for y in 0..HEIGHT {
             for x in 0..WIDTH {
-                let c = player.canvas.pixels[(y / 16 * COLUMNS + x / 16) * TILE_PIXELS + y % 16 * 16 + x % 16]
+                let c = player.canvas.pixels.view(y / 16 * COLUMNS + x / 16)[y % 16 * 16 + x % 16]
                 row[x * 4] = (c >> 16).to_u8()
                 row[x * 4 + 1] = (c >> 8).to_u8()
                 row[x * 4 + 2] = c.to_u8()
@@ -58,12 +57,11 @@ pub fn animate(mut player: Player) -> (std.bytes.Bytes, std.bytes.Bytes) {
     let dirty: Vec<u16> = []
     let count = frame_count(player.drawing.duration)
     for frame in 0..count {
+        dirty.clear()
         if frame == 0 {
             // Both the emptying of the board and the first strokes show in this frame.
             player.restart()
-            dirty = player.dirty.clone()
-        } else {
-            dirty.clear()
+            dirty.append_copy(player.dirty)
         }
         player.seek(frame * 1000 / FPS)
         dirty.append_copy(player.dirty)
@@ -71,7 +69,7 @@ pub fn animate(mut player: Player) -> (std.bytes.Bytes, std.bytes.Bytes) {
         dirty.dedup()
         gif.next(player.canvas, dirty)
         if frame + 1 == count {
-            dirty.append_copy(video.unfinished())
+            video.unfinished(mut dirty)
             dirty.sort()
             dirty.dedup()
         }
@@ -80,7 +78,7 @@ pub fn animate(mut player: Player) -> (std.bytes.Bytes, std.bytes.Bytes) {
     gif.hold(HOLD)
     gif.finish()
     for _ in 0..HOLD { video.next(player.canvas, []) }
-    (std.mem.replace(mut gif.out, std.bytes.Bytes.new()), video.to_mp4())
+    (move gif.out, video.to_mp4())
 }
 
 priv fn animate_folder(from: str, to: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Stop, std.sys.IoError } {
@@ -95,7 +93,7 @@ priv fn animate_folder(from: str, to: str) needs { std.sys.Fs, std.sys.Stdio, st
     std.sys.Stdio.write_out("animations: ${missing.len()} to make\n")?
     let start = std.sys.Clock.now()
     for name in missing {
-        let player = open_drawing(std.path.join(from, "$name.svg"))?
+        let player = Player.new(read_drawing(std.path.join(from, "$name.svg"))?)
         let (gif, mp4) = animate(mut player)
         // The GIF last: once it is there, both are.
         std.sys.Fs.write_atomic(std.path.join(to, "$name.mp4"), mp4)?

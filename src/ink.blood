@@ -11,9 +11,6 @@ pub const HEIGHT: u64 = 630
 const MARGIN_X: u64 = 60
 const MARGIN_Y: u64 = 45
 
-pub const COLUMNS: u64 = 75
-pub const ROWS: u64 = 40
-pub const TILES: u64 = 3000
 pub const TILE_PIXELS: u64 = 256
 const PAPER: u32 = 0xffffff
 
@@ -31,11 +28,11 @@ priv const NO_SLOT: u16 = 0xffff
 struct Area { left: u64, top: u64, right: u64, bottom: u64 }
 
 pub struct Canvas {
-    /// `0xRRGGBB`, one tile after the other.
-    pixels: Vec<u32>
+    /// `0xRRGGBB`.
+    pixels: Tiles<u32>
 }
 
-pub fn Canvas.new() -> Canvas { Canvas { pixels: std.Vec.filled(TILES * TILE_PIXELS, PAPER) } }
+pub fn Canvas.new() -> Canvas { Canvas { pixels: Tiles.new([PAPER; 256]) } }
 
 /// Copies all of `items` to the end of `v` in one go.
 fn append<T: std.Copy>(mut v: Vec<T>, items: [T]) {
@@ -117,7 +114,7 @@ fn Layer.slot(mut l: Layer, canvas: Canvas, tile: u64) -> u64 {
     l.tile_of.push(tile.to_u16())
     l.is_fresh.push(false)
     lengthen(mut l.masks, (slot + 1) * TILE_PIXELS, 0)
-    append(mut l.under, canvas.pixels.view_of()[tile * TILE_PIXELS..(tile + 1) * TILE_PIXELS])
+    append(mut l.under, canvas.pixels.view(tile))
     slot
 }
 
@@ -126,7 +123,13 @@ fn Layer.slot(mut l: Layer, canvas: Canvas, tile: u64) -> u64 {
 /// The ends move as the pen does while `a` and `d` stay, so a sample next to the line gets the same
 /// answer in every frame.
 @derive(Copy)
-struct Capsule { ax: f32, ay: f32, dx: f32, dy: f32, from: f32, to: f32, radius: f32 }
+struct Capsule { ax: f32, ay: f32, dx: f32, dy: f32, from: f32, to: f32, radius: f32, inverse: f32 = 0.0 }
+
+/// Prepares the one division that every sample needs.
+fn Capsule.ready(s: Capsule) -> Capsule {
+    let square = s.dx * s.dx + s.dy * s.dy
+    Capsule { inverse: if square > 0.0 { 1.0 / square } else { 0.0 }, ..s }
+}
 
 /// A convex shape: the points where `x * nx + y * ny <= c` for all four sides.
 @derive(Copy)
@@ -178,12 +181,9 @@ priv fn Capsule.outside(s: Capsule, x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f3
     let uy = y - std.simd.f32x8.splat(s.ay)
     let dx = std.simd.f32x8.splat(s.dx)
     let dy = std.simd.f32x8.splat(s.dy)
-    let square = s.dx * s.dx + s.dy * s.dy
-    let inverse: f32 = if square > 0.0 { 1.0 / square } else { 0.0 }
-    let t = clamp8((ux * dx + uy * dy) * std.simd.f32x8.splat(inverse), std.simd.f32x8.splat(s.from), std.simd.f32x8.splat(s.to))
+    let t = clamp8((ux * dx + uy * dy) * std.simd.f32x8.splat(s.inverse), std.simd.f32x8.splat(s.from), std.simd.f32x8.splat(s.to))
     let ex = ux - t * dx
     let ey = uy - t * dy
-    // Squared on both sides of the comparison would save the root, but this way both shapes work the same.
     (ex * ex + ey * ey).sqrt() - std.simd.f32x8.splat(s.radius)
 }
 
@@ -336,37 +336,19 @@ fn Layer.paint(mut l: Layer, mut canvas: Canvas, color: u32, opacity: u32, mut d
         l.is_fresh[slot] = false
         let tile = l.tile_of[slot].to_u64()
         let (left, top) = (tile % COLUMNS * 16, tile / COLUMNS * 16)
-        let masks = l.masks.view_of()[slot * TILE_PIXELS..(slot + 1) * TILE_PIXELS]
-        let under = l.under.view_of()[slot * TILE_PIXELS..(slot + 1) * TILE_PIXELS]
-        let out = canvas.pixels.slice_mut(tile * TILE_PIXELS, (tile + 1) * TILE_PIXELS)
-        let changed = false
-        let cover = l.cover
-        let role = l.role
-        for i in 0..TILE_PIXELS {
-            let mask = masks[i]
-            let alpha = ((mask.popcount() * 255 + 32) >> 6).to_u32()
-            if role != Role.Free {
-                let x = (left + i % 16).to_i64() - cover.left
-                let y = (top + i / 16).to_i64() - cover.top
-                let inside = if x >= 0 && y >= 0 && x.to_u64() < cover.width && y.to_u64() < cover.height {
-                    cover.alpha[y.to_u64() * cover.width + x.to_u64()].to_u32()
-                } else {
-                    0
-                }
-                alpha = if role == Role.Masked {
-                    (alpha * inside + 127) / 255
-                } else {
-                    255 - ((255 - alpha) * (255 - inside) + 127) / 255
-                }
-                alpha = (alpha * opacity + 127) / 255
-            }
-            let new = blend(under[i], color, alpha)
-            if new != out[i] {
-                out[i] = new
-                changed = true
-            }
+        let masks = l.masks.view_of()[slot * TILE_PIXELS..slot * TILE_PIXELS + 256]
+        let under = l.under.view_of()[slot * TILE_PIXELS..slot * TILE_PIXELS + 256]
+        let out = canvas.pixels.edit(tile)
+        let alphas = [0u32; 256]
+        for i in 0..256 { alphas[i] = ((masks[i].popcount() * 255 + 32) >> 6).to_u32() }
+        if l.role != Role.Free { l.cover.apply(mut alphas, left, top, l.role == Role.Masked, opacity) }
+        let changed = 0u32
+        for i in 0..256 {
+            let new = blend(under[i], color, alphas[i])
+            changed |= new ^ out[i]
+            out[i] = new
         }
-        if changed { dirty.push(tile.to_u16()) }
+        if changed != 0 { dirty.push(tile.to_u16()) }
     }
     l.fresh.clear()
 }

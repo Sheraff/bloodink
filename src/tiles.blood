@@ -1,0 +1,58 @@
+/// A plane of tiles, of which only those with something on them take memory.
+///
+/// Four of five tiles of a drawing never see a pen. They all share one blank tile, which also makes it
+/// possible to tell that there is nothing on them without looking.
+namespace bloodink
+
+pub const COLUMNS: u64 = 75
+pub const ROWS: u64 = 40
+pub const TILES: u64 = 3000
+
+pub struct Tiles<T> {
+    /// Which piece of `items` belongs to each tile. The first is the blank one.
+    priv slot_of: Vec<u16>
+    priv items: Vec<T>
+    priv size: u64
+}
+
+pub fn Tiles.new<T: std.Copy>(blank: [T]) -> Tiles<T> {
+    let t = Tiles<T> { slot_of: std.Vec.filled(TILES, 0u16), items: [], size: blank.len() }
+    append(mut t.items, blank)
+    t
+}
+
+@inline
+pub fn Tiles.is_blank<T: std.Copy>(t: Tiles<T>, tile: u64) -> bool { t.slot_of[tile] == 0 }
+
+@inline
+pub fn Tiles.view<T: std.Copy>(t: Tiles<T>, tile: u64) -> [T] {
+    let at = t.slot_of[tile].to_u64() * t.size
+    t.items.view_of()[at..at + t.size]
+}
+
+/// The same to write to, with memory of its own from now on.
+@inline
+pub fn Tiles.edit<T: std.Copy>(mut t: Tiles<T>, tile: u64) -> [T] {
+    if t.slot_of[tile] == 0 { t.claim(tile) }
+    let at = t.slot_of[tile].to_u64() * t.size
+    t.items.items.slice_mut(at, at + t.size)
+}
+
+@inline(never)
+priv fn Tiles.claim<T: std.Copy>(mut t: Tiles<T>, tile: u64) {
+    let end = t.items.len()
+    if end == t.items.cap() { t.items.reserve(std.num.max(end / 4, t.size * 16)) }
+    for i in 0..t.size { t.items.push(t.items[i].clone()) }
+    t.slot_of[tile] = (end / t.size).to_u16()
+}
+
+/// Makes all tiles blank again, but keeps the memory.
+pub fn Tiles.clear<T: std.Copy>(mut t: Tiles<T>) {
+    std.slice.fill(mut t.slot_of, 0)
+    t.items.truncate(t.size)
+}
+
+/// The tiles that are not blank, in order.
+pub fn Tiles.used<T: std.Copy>(t: Tiles<T>, mut out: Vec<u16>) {
+    for tile in 0..TILES { if t.slot_of[tile] != 0 { out.push(tile.to_u16()) } }
+}

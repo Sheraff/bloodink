@@ -15,14 +15,15 @@ All 194 drawings, which make 33 minutes of video, on a Ryzen 9 9955HX:
 
 | | resvg and FFmpeg | Bloodink | |
 |---|---|---|---|
-| Time | 114 s | 4.9 s | 23× |
-| CPU time | 695 s | 4.9 s | 141× |
-| Compared with playing them | 17× faster | 398× faster | |
-| Peak memory, all processes | 903 MB | 15 MB | 60× |
+| Time | 114 s | 3.6 s | 32× |
+| CPU time | 695 s | 3.6 s | 193× |
+| Compared with playing them | 17× faster | 544× faster | |
+| Peak memory, all processes | 903 MB | 5.3 MB | 170× |
 | All GIFs | 12.3 MB | 9.5 MB | −23% |
 | All MP4s | 12.7 MB | 9.4 MB | −26% |
 
-Bloodink uses one thread; the other pipeline used about six cores.
+Bloodink uses one thread; the other pipeline used about six cores. The static build for Alpine needs a little less memory
+still: 2.6 MB for a typical drawing.
 
 ## How it works
 
@@ -30,6 +31,9 @@ Bloodink uses one thread; the other pipeline used about six cores.
 active stroke has 64 sample points and remembers which ones are inked, so a frame only adds the ink since the last
 one (`src/ink.blood`). Finished strokes are just pixels on the canvas. The canvas is made of 16 by 16 tiles, and only
 tiles that a stroke touches are looked at.
+
+**Paper takes no memory.** Four of five tiles never see a pen. The canvas and the pictures that the encoders keep
+only store the others (`src/tiles.blood`), and code blank ones without looking at them.
 
 **The encoders know what changed.** Drawing was a quarter of the work; the rest was FFmpeg looking for changes in
 frames that hardly have any. So both encoders are part of the program and get the list of changed tiles.

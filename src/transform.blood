@@ -46,7 +46,7 @@ fn Quantizer.level_of_average(q: Quantizer, value: i32) -> i32 {
 
 /// Differences in, frequencies out.
 @overflow(wrap)
-pub fn forward(mut b: [i32]) {
+pub fn forward(mut b: [i32; 16]) {
     for i in 0..4 {
         let (p, q, r, s) = (b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3])
         let (a, d, c, e) = (p + s, p - s, q + r, q - r)
@@ -67,7 +67,7 @@ pub fn forward(mut b: [i32]) {
 
 /// Dequantized frequencies in, differences out.
 @overflow(wrap)
-pub fn inverse(mut b: [i32]) {
+pub fn inverse(mut b: [i32; 16]) {
     for i in 0..4 {
         let (p, q, r, s) = (b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3])
         let (a, c, d, e) = (p + r, p - r, (q >> 1) - s, q + (s >> 1))
@@ -88,7 +88,7 @@ pub fn inverse(mut b: [i32]) {
 
 /// The Hadamard transform, which is its own inverse but for a factor of 16.
 @overflow(wrap)
-pub fn hadamard(mut b: [i32]) {
+pub fn hadamard(mut b: [i32; 16]) {
     for i in 0..4 {
         let (p, q, r, s) = (b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3])
         let (a, c, d, e) = (p + q, r + s, p - q, r - s)
@@ -109,7 +109,7 @@ pub fn hadamard(mut b: [i32]) {
 
 /// How many bits a difference is likely to need: the sum of its frequencies.
 @overflow(wrap)
-pub fn effort(mut b: [i32]) -> i32 {
+pub fn effort(mut b: [i32; 16]) -> i32 {
     hadamard(mut b)
     let sum: i32 = 0
     for i in 0..16 { sum += b[i].abs() }
