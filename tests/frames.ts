@@ -24,7 +24,7 @@ type Result = { name: string, frames: number, max: number, far: number, tip: num
 if (isMainThread) {
 	const { values, positionals } = parseArgs({ allowPositionals: true, options: { every: { type: 'string', default: '10' }, show: { type: 'string', default: '8' } } })
 	const comics = resolve(positionals[0] ?? join(import.meta.dirname, '../../whiteboard-comics'))
-	if (!existsSync(join(comics, 'server/frame.ts'))) throw new Error(`${comics} is not whiteboard-comics`)
+	if (!existsSync(join(comics, 'drawings/ready'))) throw new Error(`${comics} is not whiteboard-comics`)
 	const names = positionals.length > 1 ? positionals.slice(1) : readdirSync(join(comics, 'drawings/ready')).filter(name => name.endsWith('.svg')).map(name => name.slice(0, -4))
 	const results: Result[] = []
 	const queue = [...names]
@@ -48,7 +48,10 @@ if (isMainThread) {
 	process.exitCode = bad.length ? 1 : 0
 } else {
 	const { comics, every } = workerData as { comics: string, every: number }
-	const { framesOf } = await import(join(comics, 'server/frame.ts')) as typeof import('../../whiteboard-comics/server/frame.ts')
+	// It was in `server` until the site switched to Bloodink.
+	const renderer = ['scripts', 'server'].map(folder => join(comics, folder, 'frame.ts')).find(existsSync)
+	if (!renderer) throw new Error(`${comics} has no frame.ts`)
+	const { framesOf } = await import(renderer) as { framesOf(svg: string): { duration: number, at(now?: number): Promise<{ pixels: Buffer }> } }
 	parentPort!.on('message', async (name: string) => {
 		const file = join(comics, 'drawings/ready', `${name}.svg`)
 		const result: Result = { name, frames: 0, max: 0, far: 0, tip: 0, mean: 0, at: '' }

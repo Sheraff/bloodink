@@ -1,6 +1,6 @@
 # Bloodink
 
-Turns the drawings of [Whiteboard Comics](https://github.com/sheraff/whiteboard-comics) into animations: SVGs that carry
+Turns the drawings of [Whiteboard Comics](https://github.com/Sheraff/whiteboard-comics) into animations: SVGs that carry
 their own timeline go in, a GIF and an MP4 of each come out. Written in [Blood](https://blood-lang.org), with nothing else at
 runtime: no SVG library, no FFmpeg.
 
@@ -61,6 +61,10 @@ same time.
 
 Videos have one keyframe, so jumping to the middle makes a player decode from the start. That is at most 11 seconds.
 
+## Install
+
+[Releases](https://github.com/Sheraff/bloodink/releases) have a static program for Linux on x86-64 with AVX2 (2013 or later).
+
 ## Build
 
 Needs Blood 0.0.20 and Clang 16 or later (`$BLOOD_CC` if it is not on `PATH`). The result needs a CPU with AVX2.
@@ -74,7 +78,7 @@ blood build --target x86_64-linux-musl -o bloodink    # static, for Alpine; need
 
 ```sh
 blood test                  # geometry, corners, masks, timing, code tables
-node tests/frames.ts        # frames of every drawing, compared with those of the site's own renderer
+node tests/frames.ts        # frames of every drawing, compared with those that the site made with resvg
 node tests/media.ts         # every GIF and MP4, decoded by FFmpeg and compared with its frames
 ```
 
