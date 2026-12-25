@@ -118,8 +118,8 @@ fn Layer.slot(mut l: Layer, canvas: Canvas, tile: u64) -> u64 {
     l.slot_of[tile] = slot.to_u16()
     l.tile_of.push(tile.to_u16())
     l.is_fresh.push(false)
-    lengthen(mut l.masks, (slot + 1) * TILE_PIXELS, 0)
-    lengthen(mut l.full, (slot + 1) * 16, 0)
+    append(mut l.masks, [0u64; 256])
+    append(mut l.full, [0u16; 16])
     append(mut l.under, canvas.pixels.view(tile))
     slot
 }
