@@ -35,11 +35,20 @@ priv fn write_frames(path: str, every: u64) needs { std.sys.Fs, std.sys.Stdio } 
         if frame > 0 { player.seek((frame - 1) * 1000 / FPS) }
         if frame % every != 0 && frame != count { continue }
         for y in 0..HEIGHT {
-            for x in 0..WIDTH {
-                let c = player.canvas.pixels.view(y / 16 * COLUMNS + x / 16)[y % 16 * 16 + x % 16]
-                row[x * 4] = (c >> 16).to_u8()
-                row[x * 4 + 1] = (c >> 8).to_u8()
-                row[x * 4 + 2] = c.to_u8()
+            for column in 0..COLUMNS {
+                let tile = y / 16 * COLUMNS + column
+                let chunk = row.items.slice_mut(column * 64, column * 64 + 64)
+                if player.canvas.pixels.is_blank(tile) {
+                    std.slice.fill(mut chunk, 255)
+                    continue
+                }
+                let pixels = player.canvas.pixels.view(tile)
+                for x in 0..16 {
+                    let c = pixels[y % 16 * 16 + x]
+                    chunk[x * 4] = (c >> 16).to_u8()
+                    chunk[x * 4 + 1] = (c >> 8).to_u8()
+                    chunk[x * 4 + 2] = c.to_u8()
+                }
             }
             out.write_bytes(row)?
         }
