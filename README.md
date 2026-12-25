@@ -15,15 +15,23 @@ All 194 drawings, which make 33 minutes of video, on a Ryzen 9 9955HX:
 
 | | resvg and FFmpeg | Bloodink | |
 |---|---|---|---|
-| Time | 114 s | 2.6 s | 44× |
+| Time | 114 s | 0.13 s | 880× |
 | CPU time | 695 s | 2.6 s | 267× |
-| Compared with playing them | 17× faster | 753× faster | |
-| Peak memory, all processes | 903 MB | 5.6 MB | 161× |
+| Compared with playing them | 17× faster | 15,000× faster | |
+| Peak memory, all processes | 903 MB | 140 MB | 6× |
 | All GIFs | 12.3 MB | 9.5 MB | −23% |
 | All MP4s | 12.7 MB | 9.4 MB | −26% |
 
-Bloodink uses one thread; the other pipeline used about six cores. The static build for Alpine needs a little less memory
-still: 2.6 MB for a typical drawing.
+Bloodink uses every core it is given, here 16 with two threads each; the other pipeline used about six. Each thread makes
+one drawing at a time and takes about 4 MB. So there is a choice between time and memory:
+
+| Cores | Time | CPU time | Peak memory |
+|---|---|---|---|
+| All | 0.13 s | 2.6 s | 140 MB |
+| 4 | 0.5 s | 1.6 s | 23 MB |
+| 1 (`taskset -c 0`) | 1.5 s | 1.5 s | 10 MB |
+
+A single drawing is made without any other threads. In the static build for Alpine, a typical one needs 3.5 MB.
 
 ## How it works
 

@@ -1,4 +1,5 @@
 // Decodes the GIF and the MP4 of every drawing with ffmpeg, and compares them with the frames they were made from.
+// All are made in one go, as the site does, because that is when drawings share the processor.
 //   node tests/media.ts [--every N] [whiteboard-comics] [name…]
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, symlinkSync } from 'node:fs'
@@ -24,11 +25,16 @@ if (isMainThread) {
 	const drawings = join(resolve(positionals[0] ?? join(import.meta.dirname, '../../whiteboard-comics')), 'drawings/ready')
 	const names = positionals.length > 1 ? positionals.slice(1) : readdirSync(drawings).filter(name => name.endsWith('.svg')).map(name => name.slice(0, -4))
 	const work = mkdtempSync(join(tmpdir(), 'bloodink-'))
+	const [from, to] = [join(work, 'from'), join(work, 'to')]
 	const results: Result[] = []
 	try {
+		mkdirSync(from)
+		mkdirSync(to)
+		for (const name of names) symlinkSync(join(drawings, `${name}.svg`), join(from, `${name}.svg`))
+		execFileSync(PROGRAM, [from, to], { stdio: ['ignore', 'ignore', 'inherit'] })
 		const queue = [...names]
 		await Promise.all(Array.from({ length: Math.min(queue.length, availableParallelism()) }, () => new Promise<void>((done, fail) => {
-			const worker = new Worker(new URL(import.meta.url), { workerData: { drawings, work, every: Number(values.every) } })
+			const worker = new Worker(new URL(import.meta.url), { workerData: { drawings, to, every: Number(values.every) } })
 			const next = () => {
 				const name = queue.pop()
 				if (name) worker.postMessage(name)
@@ -50,18 +56,11 @@ if (isMainThread) {
 	console.log(`${results.length} drawings, ${bad} bad`)
 	process.exitCode = bad ? 1 : 0
 } else {
-	const { drawings, work, every } = workerData as { drawings: string, work: string, every: number }
+	const { drawings, to, every } = workerData as { drawings: string, to: string, every: number }
 	parentPort!.on('message', async (name: string) => {
 		const result: Result = { name, problems: [], bytes: { gif: 0, mp4: 0 }, worst: { gif: 99, mp4: 99 }, mean: { gif: 0, mp4: 0 } }
 		try {
-			const folder = mkdtempSync(join(work, 'one-'))
-			const [from, to] = [join(folder, 'from'), join(folder, 'to')]
-			mkdirSync(from)
-			mkdirSync(to)
-			symlinkSync(join(drawings, `${name}.svg`), join(from, 'drawing.svg'))
-			execFileSync(PROGRAM, [from, to])
-			for (const kind of ['gif', 'mp4'] as const) await check(kind, name, join(to, `drawing.${kind}`), result)
-			rmSync(folder, { recursive: true })
+			for (const kind of ['gif', 'mp4'] as const) await check(kind, name, join(to, `${name}.${kind}`), result)
 		} catch (error) {
 			result.problems.push(String(error))
 		}
