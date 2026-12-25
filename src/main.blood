@@ -56,15 +56,55 @@ priv fn write_frames(path: str, every: u64) needs { std.sys.Fs, std.sys.Stdio } 
     out.finish()?
 }
 
+/// The tiles that changed in a frame, in order, and their new pixels.
+struct Changes { tiles: Vec<u16>, pixels: Vec<u32> }
+
+/// The encoders need the finished drawing first. Save what changed on the way there
+/// so we can replay the animation without drawing every stroke a second time.
+/// If it won't fit, finish the drawing and let the caller draw again.
+fn Player.record(mut p: Player, count: u64, budget: u64) -> Vec<Changes> {
+    // Limit the list itself even when many frames are empty.
+    if count > 1024 {
+        p.finish()
+        return []
+    }
+    p.restart()
+    let frames: Vec<Changes> = []
+    let left = budget
+    for frame in 0..count {
+        p.seek(frame * 1000 / FPS)
+        p.dirty.sort()
+        p.dirty.dedup()
+        if p.dirty.len() > left {
+            p.finish()
+            return []
+        }
+        left -= p.dirty.len()
+        let pixels = Vec.with_capacity<u32>(p.dirty.len() * TILE_PIXELS)
+        for tile in p.dirty { append(mut pixels, p.canvas.pixels.view(tile.to_u64())) }
+        frames.push(Changes { tiles: p.dirty.clone(), pixels })
+    }
+    frames
+}
+
+fn Changes.apply(change: Changes, mut canvas: Canvas, mut dirty: Vec<u16>) {
+    for i in 0..change.tiles.len() {
+        let out = canvas.pixels.edit(change.tiles[i].to_u64())
+        let at = i * TILE_PIXELS
+        std.slice.copy_from(mut out, change.pixels.view_of()[at..at + TILE_PIXELS])
+    }
+    dirty.append_copy(change.tiles)
+}
+
 /// Draws a drawing into both encoders at once: the finished drawing first, for apps that show a single frame,
 /// then the animation, and then the finished drawing for a while.
 pub fn animate(mut player: Player) -> (std.bytes.Bytes, std.bytes.Bytes) {
-    player.finish()
+    let count = frame_count(player.drawing.duration)
+    let frames = player.record(count, 4096) // 4 MiB of pixels at most
     let gif = Gif.new(player.drawing, player.canvas)
     let video = Video.new()
     video.first(player.canvas)
     let dirty: Vec<u16> = []
-    let count = frame_count(player.drawing.duration)
     for frame in 0..count {
         dirty.clear()
         if frame == 0 {
@@ -72,10 +112,16 @@ pub fn animate(mut player: Player) -> (std.bytes.Bytes, std.bytes.Bytes) {
             player.restart()
             dirty.append_copy(player.dirty)
         }
-        player.seek(frame * 1000 / FPS)
-        dirty.append_copy(player.dirty)
-        dirty.sort()
-        dirty.dedup()
+        if frames.is_empty() {
+            player.seek(frame * 1000 / FPS)
+            dirty.append_copy(player.dirty)
+        } else {
+            frames[frame].apply(mut player.canvas, mut dirty)
+        }
+        if frame == 0 || frames.is_empty() {
+            dirty.sort()
+            dirty.dedup()
+        }
         gif.next(player.canvas, dirty)
         if frame + 1 == count {
             video.unfinished(mut dirty)
