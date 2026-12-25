@@ -31,13 +31,9 @@ pub struct Gif {
 
 /// The strings the compressor has seen, as a tree: every one is another plus a color.
 priv struct Strings {
-    /// The longer strings that start with this one: the first of them, and for each the next.
+    /// At string * COLORS + color, the extended string, or zero if it is new.
     child: Vec<u16>
-    sibling: Vec<u16>
-    color: Vec<u8>
-    /// The color that most pixels have, and for each string the one that goes on with it.
     usual: u8
-    with_usual: Vec<u16>
     /// The strings of nothing but that color, from short to long.
     pure: Vec<u16>
     count: u64
@@ -161,9 +157,8 @@ pub fn Gif.new(drawing: Drawing, finished: Canvas) -> Gif {
         palette: Palette.of(drawing, finished), colors: Tiles.new([0u8; 256]), row: std.Vec.filled(COLUMNS * 16, 0u8)
         out: std.bytes.Bytes.new(), delay_at: 0, delay: 0
         strings: Strings {
-            child: std.Vec.filled(CLEAR_ABOVE, 0u16), sibling: std.Vec.filled(CLEAR_ABOVE, 0u16)
-            color: std.Vec.filled(CLEAR_ABOVE, 0u8), count: 0
-            usual: 0, with_usual: std.Vec.filled(CLEAR_ABOVE, 0u16), pure: []
+            child: std.Vec.filled(CLEAR_ABOVE * COLORS, 0u16), count: 0
+            usual: 0, pure: []
         }
     }
     g.out.push_str("GIF89a")
@@ -295,8 +290,8 @@ priv fn Pieces.flush(mut p: Pieces, mut out: std.bytes.Bytes) {
 }
 
 priv fn Strings.clear(mut s: Strings) {
-    std.slice.fill(mut s.child.items.slice_mut(0, COLORS), 0)
-    std.slice.fill(mut s.with_usual.items.slice_mut(0, COLORS), 0)
+    // Clear just the roots. The other rows are cleared as their codes are assigned.
+    std.slice.fill(mut s.child.items.slice_mut(0, COLORS * COLORS), 0)
     s.pure.clear()
     s.pure.push(s.usual.to_u16())
     s.count = 34
@@ -304,25 +299,15 @@ priv fn Strings.clear(mut s: Strings) {
 
 @inline
 priv fn Strings.longer(s: Strings, string: u64, color: u8) -> u64 {
-    if color == s.usual { return s.with_usual[string].to_u64() }
-    let next = s.child[string].to_u64()
-    while next != 0 && s.color[next] != color { next = s.sibling[next].to_u64() }
-    next
+    s.child[string * COLORS + color.to_u64()].to_u64()
 }
 
 priv fn Strings.add(mut s: Strings, string: u64, color: u8) {
     let new = s.count
     s.count += 1
-    s.child[new] = 0
-    s.with_usual[new] = 0
-    if color == s.usual {
-        s.with_usual[string] = new.to_u16()
-        if s.pure[s.pure.len() - 1].to_u64() == string { s.pure.push(new.to_u16()) }
-        return
-    }
-    s.color[new] = color
-    s.sibling[new] = s.child[string]
-    s.child[string] = new.to_u16()
+    std.slice.fill(mut s.child.items.slice_mut(new * COLORS, (new + 1) * COLORS), 0)
+    s.child[string * COLORS + color.to_u64()] = new.to_u16()
+    if color == s.usual && s.pure[s.pure.len() - 1].to_u64() == string { s.pure.push(new.to_u16()) }
 }
 
 /// How many pixels can have the usual color, from the first on.
@@ -376,7 +361,8 @@ priv fn Gif.compress(mut g: Gif, left: u64, top: u64, right: u64, bottom: u64, a
                         run -= step
                         now = g.strings.pure[pure - 1].to_u64()
                         string = .Some(now)
-                    } else if !all && g.strings.child[now] != 0 {
+                    } else if !all && g.strings.longer(now, g.row[at]) != 0 {
+                        // The unchanged pixel can extend the string with its own color.
                         break
                     } else {
                         pieces.put(mut g.out, now.to_u32(), size)
