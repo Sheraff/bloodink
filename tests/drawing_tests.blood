@@ -29,6 +29,20 @@ priv fn ink_of(p: Player) -> f64 {
 
 priv fn close(a: f64, b: f64, by: f64) -> bool { (a - b).abs() <= by }
 
+test "new tiles start with the whole blank tile, even after clearing" {
+    let blank = [235u8, 128, 128]
+    let tiles = Tiles.new(blank)
+    for _ in 0..2 {
+        for i in 0..100 {
+            let pixels = tiles.edit(i)
+            assert pixels.eq(blank)
+            pixels[1] = i.to_u8()
+        }
+        for i in 0..100 { assert tiles.view(i)[1] == i.to_u8() }
+        tiles.clear()
+    }
+}
+
 test "numbers need no separators" {
     let path = Path.parse("M1.5.5-2-.25L10,20l-1-1h5v-5H0V0z")?
     let want: Vec<Point> = [

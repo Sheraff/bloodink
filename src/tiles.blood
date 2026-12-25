@@ -41,8 +41,8 @@ pub fn Tiles.edit<T: std.Copy>(mut t: Tiles<T>, tile: u64) -> [T] {
 @inline(never)
 priv fn Tiles.claim<T: std.Copy>(mut t: Tiles<T>, tile: u64) {
     let end = t.items.len()
-    if end == t.items.cap() { t.items.reserve(std.num.max(end / 4, t.size * 16)) }
-    for i in 0..t.size { t.items.push(t.items[i].clone()) }
+    if t.items.cap() - end < t.size { t.items.reserve(std.num.max(end / 4, t.size * 16)) }
+    t.items.items.copy_within(end, 0, t.size)
     t.slot_of[tile] = (end / t.size).to_u16()
 }
 
