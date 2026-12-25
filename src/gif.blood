@@ -73,25 +73,30 @@ fn Palette.of(drawing: Drawing, finished: Canvas) -> Palette {
     }
     // How many pixels are on the edge of each ink.
     let edges = std.Vec.filled(inks.len(), 1u64)
-    let last_color = PAPER
-    let last_ink = 0u64
+    let seen = std.Vec.filled(1024, PAPER << 8)
     for tile in 0..TILES {
         if finished.pixels.is_blank(tile) { continue }
         for c in finished.pixels.view(tile) {
             if c == PAPER || inks.contains(c) { continue }
-            if c != last_color {
+            let slot = ((c.wrapping_mul(0x9e3779b1)) >> 22).to_u64()
+            let entry = seen[slot]
+            let ink = if entry >> 8 == c {
+                (entry & 0xff).to_u64()
+            } else {
                 let best = std.u32.MAX
+                let pick = 0u64
                 for i in 0..inks.len() {
                     let part = share(c, inks[i])
                     let off = color_distance(c, blend(PAPER, inks[i], part))
                     if off < best {
                         best = off
-                        last_ink = i
+                        pick = i
                     }
                 }
-                last_color = c
+                seen[slot] = c << 8 | pick.to_u32()
+                pick
             }
-            edges[last_ink] += 1
+            edges[ink] += 1
         }
     }
     let steps = std.Vec.filled(inks.len(), 1u64)
@@ -192,12 +197,32 @@ pub fn Gif.hold(mut g: Gif, count: u64) {
 pub fn Gif.next(mut g: Gif, canvas: Canvas, dirty: [u16]) {
     let (left, top) = (WIDTH, HEIGHT)
     let (right, bottom) = (0u64, 0u64)
+    let zero = std.simd.u8x16.splat(0)
+    let fresh = std.simd.u8x16.splat(FRESH)
     for tile16 in dirty {
         let tile = tile16.to_u64()
         let (x0, y0) = (tile % COLUMNS * 16, tile / COLUMNS * 16)
+        let rows = std.num.min(HEIGHT - y0, 16)
+        if canvas.pixels.is_blank(tile) {
+            if g.colors.is_blank(tile) { continue }
+            let colors = g.colors.edit(tile)
+            for y in 0..rows {
+                let cur = std.simd.u8x16.load_slice(colors, y * 16)
+                let diff = cur != zero
+                let changed = diff.bitmask()
+                if changed != 0 {
+                    std.simd.u8x16.select(diff, fresh, cur).store_slice(mut colors, y * 16)
+                    left = std.num.min(left, x0 + changed.trailing_zeros().to_u64())
+                    right = std.num.max(right, x0 + 32 - changed.leading_zeros().to_u64())
+                    top = std.num.min(top, y0 + y)
+                    bottom = std.num.max(bottom, y0 + y + 1)
+                }
+            }
+            continue
+        }
         let pixels = canvas.pixels.view(tile)
         let colors = g.colors.edit(tile)
-        for y in 0..std.num.min(HEIGHT - y0, 16) {
+        for y in 0..rows {
             // The columns that changed, one bit each.
             let changed = 0u32
             for x in 0..16 {
@@ -220,8 +245,10 @@ pub fn Gif.next(mut g: Gif, canvas: Canvas, dirty: [u16]) {
         return
     }
     g.frame(left, top, right, bottom, false)
-    for tile in dirty {
-        let colors = g.colors.edit(tile.to_u64())
+    for tile16 in dirty {
+        let tile = tile16.to_u64()
+        if g.colors.is_blank(tile) { continue }
+        let colors = g.colors.edit(tile)
         for i in 0..TILE_PIXELS { colors[i] &= 0x7f }
     }
 }
@@ -244,26 +271,27 @@ priv fn Gif.frame(mut g: Gif, left: u64, top: u64, right: u64, bottom: u64, all:
     g.compress(left, top, right, bottom, all)
 }
 
-/// Bits from the lowest up, in pieces of up to 255 bytes with their length in front.
-@derive(Copy)
-priv struct Pieces { held: u64, count: u64, length_at: u64 }
+/// Bits from the lowest up, buffered into sub-blocks of up to 255 bytes with their length in front.
+priv struct Pieces { held: u64, count: u64, buf: [u8; 256], len: u64 }
 
 @inline
 priv fn Pieces.put(mut p: Pieces, mut out: std.bytes.Bytes, code: u32, size: u64) {
     p.held |= code.to_u64() << p.count
     p.count += size
-    while p.count >= 8 { p.push(mut out) }
+    while p.count >= 8 {
+        p.buf[p.len] = p.held.to_u8()
+        p.len += 1
+        if p.len == 256 { p.flush(mut out) }
+        p.held = p.held >> 8
+        p.count -= 8
+    }
 }
 
-priv fn Pieces.push(mut p: Pieces, mut out: std.bytes.Bytes) {
-    if out.len() - p.length_at == 256 {
-        out.set(p.length_at, 255)
-        p.length_at = out.len()
-        out.push_byte(0)
-    }
-    out.push_byte(p.held.to_u8())
-    p.held = p.held >> 8
-    p.count = if p.count > 8 { p.count - 8 } else { 0 }
+@inline(never)
+priv fn Pieces.flush(mut p: Pieces, mut out: std.bytes.Bytes) {
+    p.buf[0] = (p.len - 1).to_u8()
+    out.push_bytes(p.buf[0..p.len])
+    p.len = 1
 }
 
 priv fn Strings.clear(mut s: Strings) {
@@ -313,8 +341,7 @@ priv fn usual_run(row: [u8], all: bool) -> u64 {
 priv fn Gif.compress(mut g: Gif, left: u64, top: u64, right: u64, bottom: u64, all: bool) {
     g.strings.usual = if all { 0 } else { TRANSPARENT }
     g.out.push_byte(DEPTH.to_u8())
-    let pieces = Pieces { held: 0, count: 0, length_at: g.out.len() }
-    g.out.push_byte(0)
+    let pieces = Pieces { held: 0, count: 0, buf: [0u8; 256], len: 1 }
     let size = DEPTH + 1
     g.strings.clear()
     pieces.put(mut g.out, CLEAR, size)
@@ -328,25 +355,51 @@ priv fn Gif.compress(mut g: Gif, left: u64, top: u64, right: u64, bottom: u64, a
         }
         let at = left
         while at < right {
-            let c = g.row[at]
-            let free = !all && c & FRESH == 0
-            let color = c & 0x7f
             let .Some(now) = string else {
+                let c = g.row[at]
+                let free = !all && c & FRESH == 0
+                let color = c & 0x7f
                 string = .Some((if free { TRANSPARENT } else { color }).to_u64())
                 pure = if (if all { color == 0 } else { free }) { 1 } else { 0 }
                 at += 1
                 continue
             }
-            // Most pixels are in long runs of the usual color, which need not be followed one by one.
-            if pure > 0 && pure < g.strings.pure.len() {
-                let count = usual_run(g.row.view_of()[at..std.num.min(right, at + g.strings.pure.len() - pure)], all)
-                if count > 0 {
-                    pure += count
-                    at += count
-                    string = .Some(g.strings.pure[pure - 1].to_u64())
-                    continue
+            // Most pixels are in long runs of the usual color; scan the whole run once and step through it.
+            if pure > 0 {
+                let run = usual_run(g.row.view_of()[at..right], all)
+                while run > 0 {
+                    let avail = g.strings.pure.len() - pure
+                    if avail > 0 {
+                        let step = std.num.min(run, avail)
+                        pure += step
+                        at += step
+                        run -= step
+                        now = g.strings.pure[pure - 1].to_u64()
+                        string = .Some(now)
+                    } else if !all && g.strings.child[now] != 0 {
+                        break
+                    } else {
+                        pieces.put(mut g.out, now.to_u32(), size)
+                        if g.strings.count == CLEAR_ABOVE {
+                            pieces.put(mut g.out, CLEAR, size)
+                            g.strings.clear()
+                            size = DEPTH + 1
+                        } else {
+                            if g.strings.count == 1 << size { size += 1 }
+                            g.strings.add(now, g.strings.usual)
+                        }
+                        now = g.strings.usual.to_u64()
+                        string = .Some(now)
+                        pure = 1
+                        at += 1
+                        run -= 1
+                    }
                 }
+                if at >= right { break }
             }
+            let c = g.row[at]
+            let free = !all && c & FRESH == 0
+            let color = c & 0x7f
             at += 1
             let next = if free { g.strings.longer(now, TRANSPARENT) } else { 0 }
             if next == 0 { next = g.strings.longer(now, color) }
@@ -373,9 +426,11 @@ priv fn Gif.compress(mut g: Gif, left: u64, top: u64, right: u64, bottom: u64, a
     pieces.put(mut g.out, (string ?? 0).to_u32(), size)
     if g.strings.count == 1 << size && size < 12 { size += 1 }
     pieces.put(mut g.out, END, size)
-    while pieces.count > 0 { pieces.push(mut g.out) }
-    let length = g.out.len() - pieces.length_at - 1
-    g.out.set(pieces.length_at, length.to_u8())
+    if pieces.count > 0 {
+        pieces.buf[pieces.len] = pieces.held.to_u8()
+        pieces.len += 1
+    }
+    if pieces.len > 1 { pieces.flush(mut g.out) }
     g.out.push_byte(0)
 }
 
