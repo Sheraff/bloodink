@@ -235,3 +235,29 @@ test "what cannot be drawn is refused" {
     assert refusal("<path d=\"M1,1L2") == "the file ends inside a tag"
     assert refusal("$line=\"0\"/>") == "the numbers in \"0\""
 }
+
+test "replaying changed tiles gives the same frames as drawing again" {
+    // Two strokes in the same tile, a pause, then a stroke across several tiles.
+    let body = """
+        <path d="M104,105h3" stroke="#000" stroke-width="2" data-l="3" data-t="0 10"/>
+        <path d="M104,105v3" stroke="#f00" stroke-width="2" data-l="3" data-t="10 10"/>
+        <path d="M104,105h80" stroke="#00f" stroke-width="4" data-l="80" data-t="150 100"/>
+        """
+    let p = Player.new(drawing_of(body)?)
+    let frames = p.record(6, 100)
+    assert frames.len() == 6 && frames[1].tiles.len() == 1 && frames[2].tiles.is_empty()
+    let canvas = Canvas.new()
+    p.restart()
+    for i in 0..frames.len() {
+        let dirty: Vec<u16> = []
+        frames[i].apply(mut canvas, mut dirty)
+        p.seek(i * 50)
+        p.dirty.sort()
+        p.dirty.dedup()
+        assert dirty == p.dirty
+        for tile in 0..TILES { assert canvas.pixels.view(tile).eq(p.canvas.pixels.view(tile)) }
+    }
+    // Running out of space partway through must still leave the finished drawing.
+    assert p.record(6, 2).is_empty()
+    for tile in 0..TILES { assert canvas.pixels.view(tile).eq(p.canvas.pixels.view(tile)) }
+}

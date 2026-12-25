@@ -32,6 +32,10 @@ active stroke has 64 sample points and remembers which ones are inked, so a fram
 one (`src/ink.blood`). Finished strokes are just pixels on the canvas. The canvas is made of 16 by 16 tiles, and only
 tiles that a stroke touches are looked at.
 
+**The finished drawing comes first.** Both encoders need it before they can show the animation. As the pen moves,
+Bloodink saves the tiles that changed in each frame. Once it gets to the end it can play them back into both encoders.
+If there are more than 1024 frames or the saved pixels would take more than 4 MiB, it draws the animation again instead.
+
 **Paper takes no memory.** Four of five tiles never see a pen. The canvas and the pictures that the encoders keep
 only store the others (`src/tiles.blood`), and code blank ones without looking at them.
 
