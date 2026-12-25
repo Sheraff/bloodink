@@ -80,24 +80,45 @@ fn Cover.shown(c: Cover, x: u64, y: u64) -> u32 {
     bits
 }
 
+/// Exact `(a * b + 127) / 255` for bytes in `0..=255`.
+@inline
+@overflow(wrap)
+priv fn mul255(a: u32, b: u32) -> u32 {
+    let x = a * b + 128
+    (x + (x >> 8)) >> 8
+}
+
 /// Combines the cover with a pen's ink in the tile at (`left`, `top`): the ink only shows inside the cover, or both are
 /// one shape.
 @overflow(wrap)
 fn Cover.apply(c: Cover, mut alphas: [u32; 256], left: u64, top: u64, masked: bool, opacity: u32) {
+    let dx = left.to_i64() - c.left
+    let x_from = if dx < 0 { std.num.min((-dx).to_u64(), 16) } else { 0 }
+    let x_to = if dx + 16 > c.width.to_i64() {
+        let avail = c.width.to_i64() - dx
+        if avail > 0 { std.num.min(avail.to_u64(), 16) } else { 0 }
+    } else {
+        16
+    }
+    let fade = opacity != 255
     for y in 0..16 {
         let inside = [0u32; 16]
         let row = (top + y).to_i64() - c.top
-        if row >= 0 && row.to_u64() < c.height {
-            let line = c.alpha.view_of()[row.to_u64() * c.width..(row.to_u64() + 1) * c.width]
-            for x in 0..16 {
-                let at = (left + x).to_i64() - c.left
-                if at >= 0 && at.to_u64() < line.len() { inside[x] = line[at.to_u64()].to_u32() }
-            }
+        if row >= 0 && row.to_u64() < c.height && x_from < x_to {
+            let base = row.to_u64() * c.width + (dx + x_from.to_i64()).to_u64()
+            for x in x_from..x_to { inside[x] = c.alpha[base + (x - x_from)].to_u32() }
         }
-        for x in 0..16 {
-            let pen = alphas[y * 16 + x]
-            let both = if masked { (pen * inside[x] + 127) / 255 } else { 255 - ((255 - pen) * (255 - inside[x]) + 127) / 255 }
-            alphas[y * 16 + x] = (both * opacity + 127) / 255
+        let line = y * 16
+        if masked {
+            for x in 0..16 {
+                let both = mul255(alphas[line + x], inside[x])
+                alphas[line + x] = if fade { mul255(both, opacity) } else { both }
+            }
+        } else {
+            for x in 0..16 {
+                let both = 255 - mul255(255 - alphas[line + x], 255 - inside[x])
+                alphas[line + x] = if fade { mul255(both, opacity) } else { both }
+            }
         }
     }
 }

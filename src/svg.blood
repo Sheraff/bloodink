@@ -116,11 +116,18 @@ priv fn Tag.has(tag: Tag, d: [u8], name: str, value: str) -> bool {
     d[s.from..s.to].eq(value)
 }
 
-/// Refuses attributes that are not in `known`, a list with a space around every name.
-priv fn Tag.only(tag: Tag, d: [u8], known: str) fails { Unsupported } {
+/// Refuses attributes that are not in `known`.
+priv fn Tag.only(tag: Tag, d: [u8], known: [str]) fails { Unsupported } {
     for s in tag.names {
-        let name = text_of(d, s)
-        if !known.contains(" $name ") { fail Unsupported { why: "<${text_of(d, tag.name)} $name>" } }
+        let raw = d[s.from..s.to]
+        let ok = false
+        for name in known {
+            if raw.eq(name) {
+                ok = true
+                break
+            }
+        }
+        if !ok { fail Unsupported { why: "<${text_of(d, tag.name)} ${text_of(d, s)}>" } }
     }
 }
 
@@ -186,7 +193,10 @@ priv fn Tag.place(tag: Tag, d: [u8]) -> Transform fails { Unsupported } {
     Transform { a: m[0], b: m[1], x: m[4], y: m[5] }.after(place)
 }
 
-priv const ON_STROKES: str = " d href x y transform pathLength data-l data-t data-fill fill stroke stroke-width stroke-linecap stroke-linejoin "
+priv const ON_STROKES: [str; 14] = [
+    "d", "href", "x", "y", "transform", "pathLength", "data-l", "data-t", "data-fill", "fill", "stroke", "stroke-width",
+    "stroke-linecap", "stroke-linejoin",
+]
 
 pub fn Drawing.parse(d: [u8]) -> Drawing fails { Unsupported } {
     let drawing = Drawing { width: 0.0, height: 0.0, pens: [], clips: [], strokes: [], duration: 0 }
@@ -203,7 +213,7 @@ pub fn Drawing.parse(d: [u8]) -> Drawing fails { Unsupported } {
             continue
         }
         if tag.is(d, "svg") {
-            tag.only(d, " xmlns viewBox width height fill stroke-linecap stroke-linejoin ")?
+            tag.only(d, ["xmlns", "viewBox", "width", "height", "fill", "stroke-linecap", "stroke-linejoin"])?
             if !tag.has(d, "fill", "none") || !tag.has(d, "stroke-linecap", "round") || !tag.has(d, "stroke-linejoin", "round") {
                 fail Unsupported { why: "a drawing whose lines are not round" }
             }
@@ -216,16 +226,16 @@ pub fn Drawing.parse(d: [u8]) -> Drawing fails { Unsupported } {
         } else if tag.is(d, "defs") {
             in_defs = true
         } else if tag.is(d, "clipPath") && in_defs {
-            tag.only(d, " id ")?
+            tag.only(d, ["id"])?
             let .Some(s) = tag.find(d, "id") else { fail Unsupported { why: "a mask without a name" } }
             clip_name = text_of(d, s)
         } else if tag.is(d, "path") && in_defs && !clip_name.is_empty() {
-            tag.only(d, " d ")?
+            tag.only(d, ["d"])?
             clip_names.insert(move clip_name, drawing.clips.len())
             clip_name = ""
             drawing.clips.push(tag.path(d)?)
         } else if tag.is(d, "path") && in_defs {
-            tag.only(d, " id clip-path stroke-width pathLength data-l d ")?
+            tag.only(d, ["id", "clip-path", "stroke-width", "pathLength", "data-l", "d"])?
             let .Some(s) = tag.find(d, "id") else { fail Unsupported { why: "a letter without a name" } }
             pen_names.insert(text_of(d, s), drawing.pens.len())
             let clip: Option<u64> = .None

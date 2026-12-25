@@ -23,6 +23,21 @@ priv const HALF_TILE: f32 = 11.3138
 priv const FULL: u64 = 0xffff_ffff_ffff_ffff
 priv const NO_SLOT: u16 = 0xffff
 
+priv const SAMPLE_X: [f32; 64] = sample_xs()
+priv const SAMPLE_Y: [f32; 64] = sample_ys()
+
+priv fn sample_xs() -> [f32; 64] {
+    let out = [0.0f32; 64]
+    for i in 0..64 { out[i] = (i.to_f32() + 0.5) / 64.0 - 0.5 }
+    out
+}
+
+priv fn sample_ys() -> [f32; 64] {
+    let out = [0.0f32; 64]
+    for i in 0..64 { out[i] = ((i * LATTICE % 64).to_f32() + 0.5) / 64.0 - 0.5 }
+    out
+}
+
 /// Pixels, as half-open ranges.
 @derive(Copy)
 struct Area { left: u64, top: u64, right: u64, bottom: u64 }
@@ -64,8 +79,6 @@ struct Layer {
     /// Slots that have changed since they were last painted.
     fresh: Vec<u16>
     is_fresh: Vec<bool>
-    sample_x: Vec<f32>
-    sample_y: Vec<f32>
 }
 
 fn Layer.new() -> Layer {
@@ -80,8 +93,6 @@ fn Layer.new() -> Layer {
         under: []
         fresh: []
         is_fresh: []
-        sample_x: [(i.to_f32() + 0.5) / 64.0 - 0.5 for i in 0..64]
-        sample_y: [((i * LATTICE % 64).to_f32() + 0.5) / 64.0 - 0.5 for i in 0..64]
     }
 }
 
@@ -129,12 +140,23 @@ fn Layer.slot(mut l: Layer, canvas: Canvas, tile: u64) -> u64 {
 /// The ends move as the pen does while `a` and `d` stay, so a sample next to the line gets the same
 /// answer in every frame.
 @derive(Copy)
-struct Capsule { ax: f32, ay: f32, dx: f32, dy: f32, from: f32, to: f32, radius: f32, inverse: f32 = 0.0 }
+struct Capsule {
+    ax: f32, ay: f32, dx: f32, dy: f32, from: f32, to: f32, radius: f32
+    idx: f32 = 0.0, idy: f32 = 0.0, r_sq: f32 = 0.0, far_sq: f32 = 0.0, deep_sq: f32 = 0.0
+}
 
-/// Prepares the one division that every sample needs.
+/// Prepares the division and squared thresholds that every sample needs.
 fn Capsule.ready(s: Capsule) -> Capsule {
     let square = s.dx * s.dx + s.dy * s.dy
-    Capsule { inverse: if square > 0.0 { 1.0 / square } else { 0.0 }, ..s }
+    let inv = if square > 0.0 { 1.0 / square } else { 0.0 }
+    let far = s.radius + HALF_PIXEL
+    let deep = s.radius - HALF_PIXEL
+    Capsule {
+        idx: s.dx * inv, idy: s.dy * inv
+        r_sq: s.radius * s.radius, far_sq: far * far
+        deep_sq: if deep >= 0.0 { deep * deep } else { -1.0 }
+        ..s
+    }
 }
 
 /// A convex shape: the points where `x * nx + y * ny <= c` for all four sides.
@@ -175,22 +197,18 @@ fn Convex.around(xs: [f32; 4], ys: [f32; 4]) -> Convex {
 
 @inline
 priv fn clamp8(v: simd<f32, 8>, low: simd<f32, 8>, high: simd<f32, 8>) -> simd<f32, 8> {
-    let raised = std.simd.f32x8.select(v < low, low, v)
-    std.simd.f32x8.select(raised > high, high, raised)
+    std.simd.f32x8.min(std.simd.f32x8.max(v, low), high)
 }
 
-/// How far eight points are outside a shape, or how far inside if negative. Outside corners it may say
-/// less than the real distance, never more.
 @inline
-priv fn Capsule.outside(s: Capsule, x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> {
-    let ux = x - std.simd.f32x8.splat(s.ax)
-    let uy = y - std.simd.f32x8.splat(s.ay)
-    let dx = std.simd.f32x8.splat(s.dx)
-    let dy = std.simd.f32x8.splat(s.dy)
-    let t = clamp8((ux * dx + uy * dy) * std.simd.f32x8.splat(s.inverse), std.simd.f32x8.splat(s.from), std.simd.f32x8.splat(s.to))
-    let ex = ux - t * dx
-    let ey = uy - t * dy
-    (ex * ex + ey * ey).sqrt() - std.simd.f32x8.splat(s.radius)
+priv fn Capsule.dist_sq(s: Capsule, ux: simd<f32, 8>, uy: simd<f32, 8>) -> simd<f32, 8> {
+    let t = clamp8(
+        std.simd.f32x8.fma(ux, std.simd.f32x8.splat(s.idx), uy * std.simd.f32x8.splat(s.idy)),
+        std.simd.f32x8.splat(s.from), std.simd.f32x8.splat(s.to),
+    )
+    let ex = std.simd.f32x8.fma(t, std.simd.f32x8.splat(-s.dx), ux)
+    let ey = std.simd.f32x8.fma(t, std.simd.f32x8.splat(-s.dy), uy)
+    std.simd.f32x8.fma(ex, ex, ey * ey)
 }
 
 @inline
@@ -198,49 +216,136 @@ priv fn Convex.outside(s: Convex, x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32,
     let most = std.simd.f32x8.splat(-1.0e9)
     for i in 0..4 {
         let d = x * std.simd.f32x8.splat(s.nx[i]) + y * std.simd.f32x8.splat(s.ny[i]) - std.simd.f32x8.splat(s.c[i])
-        most = std.simd.f32x8.select(d > most, d, most)
+        most = std.simd.f32x8.max(d, most)
     }
     most
 }
 
-@inline
-priv fn Wedge.outside(s: Wedge, x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> {
-    let px = x - std.simd.f32x8.splat(s.x)
-    let py = y - std.simd.f32x8.splat(s.y)
-    let a = std.simd.f32x8.splat(0.0) - (px * std.simd.f32x8.splat(s.ux) + py * std.simd.f32x8.splat(s.uy))
-    let b = px * std.simd.f32x8.splat(s.vx) + py * std.simd.f32x8.splat(s.vy)
-    let c = (px * px + py * py).sqrt() - std.simd.f32x8.splat(s.radius)
-    let ab = std.simd.f32x8.select(a > b, a, b)
-    std.simd.f32x8.select(ab > c, ab, c)
-}
-
 priv trait Shape {
-    fn distances(s: Self, x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8>
     /// Left, top, right, bottom.
     fn box(s: Self) -> (f32, f32, f32, f32)
+    /// Whether the tile center `(x, y)` is strictly further than `HALF_TILE` outside the shape.
+    fn far_tile(s: Self, x: f32, y: f32) -> bool
+    /// Bitmasks of which of 8 pixels are within `HALF_PIXEL` (touched) and at least `HALF_PIXEL` inside (covered).
+    fn row(s: Self, x: simd<f32, 8>, y: simd<f32, 8>) -> (u32, u32)
+    /// Adds any newly hit samples of the pixel centered at `(px, py)` to `old`.
+    fn samples(s: Self, px: f32, py: f32, old: u64) -> u64
 }
 
 impl Shape for Capsule {
-    @inline
-    fn distances(s: Capsule, x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> { s.outside(x, y) }
     fn box(s: Capsule) -> (f32, f32, f32, f32) {
         let (x0, y0) = (s.ax + s.from * s.dx, s.ay + s.from * s.dy)
         let (x1, y1) = (s.ax + s.to * s.dx, s.ay + s.to * s.dy)
         let r = s.radius
         (std.num.min(x0, x1) - r, std.num.min(y0, y1) - r, std.num.max(x0, x1) + r, std.num.max(y0, y1) + r)
     }
+    @inline
+    fn far_tile(s: Capsule, x: f32, y: f32) -> bool {
+        let (ux, uy) = (x - s.ax, y - s.ay)
+        let t = std.num.clamp(ux * s.idx + uy * s.idy, s.from, s.to)
+        let (ex, ey) = (ux - t * s.dx, uy - t * s.dy)
+        let limit = s.radius + HALF_TILE
+        ex * ex + ey * ey > limit * limit
+    }
+    @inline
+    fn row(s: Capsule, x: simd<f32, 8>, y: simd<f32, 8>) -> (u32, u32) {
+        let d2 = s.dist_sq(x - std.simd.f32x8.splat(s.ax), y - std.simd.f32x8.splat(s.ay))
+        ((d2 < std.simd.f32x8.splat(s.far_sq)).bitmask(), (d2 <= std.simd.f32x8.splat(s.deep_sq)).bitmask())
+    }
+    @inline
+    fn samples(s: Capsule, px: f32, py: f32, old: u64) -> u64 {
+        let ux0 = std.simd.f32x8.splat(px - s.ax)
+        let uy0 = std.simd.f32x8.splat(py - s.ay)
+        let r_sq = std.simd.f32x8.splat(s.r_sq)
+        let new = old
+        for i in 0..8 {
+            if (old >> (i * 8)) & 0xff == 0xff { continue }
+            let d2 = s.dist_sq(ux0 + std.simd.f32x8.load_slice(SAMPLE_X, i * 8), uy0 + std.simd.f32x8.load_slice(SAMPLE_Y, i * 8))
+            new |= (d2 <= r_sq).bitmask().to_u64() << (i * 8)
+        }
+        new
+    }
 }
 
 impl Shape for Convex {
-    @inline
-    fn distances(s: Convex, x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> { s.outside(x, y) }
     fn box(s: Convex) -> (f32, f32, f32, f32) { (s.left, s.top, s.right, s.bottom) }
+    @inline
+    fn far_tile(s: Convex, x: f32, y: f32) -> bool {
+        let most = -1.0e9f32
+        for i in 0..4 { most = std.num.max(most, x * s.nx[i] + y * s.ny[i] - s.c[i]) }
+        most > HALF_TILE
+    }
+    @inline
+    fn row(s: Convex, x: simd<f32, 8>, y: simd<f32, 8>) -> (u32, u32) {
+        let d = s.outside(x, y)
+        ((d < std.simd.f32x8.splat(HALF_PIXEL)).bitmask(), (d <= std.simd.f32x8.splat(-HALF_PIXEL)).bitmask())
+    }
+    @inline
+    fn samples(s: Convex, px: f32, py: f32, old: u64) -> u64 {
+        let b0 = std.simd.f32x8.splat(px * s.nx[0] + py * s.ny[0] - s.c[0])
+        let b1 = std.simd.f32x8.splat(px * s.nx[1] + py * s.ny[1] - s.c[1])
+        let b2 = std.simd.f32x8.splat(px * s.nx[2] + py * s.ny[2] - s.c[2])
+        let b3 = std.simd.f32x8.splat(px * s.nx[3] + py * s.ny[3] - s.c[3])
+        let zero = std.simd.f32x8.splat(0.0)
+        let new = old
+        for i in 0..8 {
+            if (old >> (i * 8)) & 0xff == 0xff { continue }
+            let sx = std.simd.f32x8.load_slice(SAMPLE_X, i * 8)
+            let sy = std.simd.f32x8.load_slice(SAMPLE_Y, i * 8)
+            let d0 = b0 + sx * std.simd.f32x8.splat(s.nx[0]) + sy * std.simd.f32x8.splat(s.ny[0])
+            let d1 = b1 + sx * std.simd.f32x8.splat(s.nx[1]) + sy * std.simd.f32x8.splat(s.ny[1])
+            let d2 = b2 + sx * std.simd.f32x8.splat(s.nx[2]) + sy * std.simd.f32x8.splat(s.ny[2])
+            let d3 = b3 + sx * std.simd.f32x8.splat(s.nx[3]) + sy * std.simd.f32x8.splat(s.ny[3])
+            let most = std.simd.f32x8.max(std.simd.f32x8.max(d0, d1), std.simd.f32x8.max(d2, d3))
+            new |= (most <= zero).bitmask().to_u64() << (i * 8)
+        }
+        new
+    }
 }
 
 impl Shape for Wedge {
-    @inline
-    fn distances(s: Wedge, x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> { s.outside(x, y) }
     fn box(s: Wedge) -> (f32, f32, f32, f32) { (s.x - s.radius, s.y - s.radius, s.x + s.radius, s.y + s.radius) }
+    @inline
+    fn far_tile(s: Wedge, x: f32, y: f32) -> bool {
+        let (px, py) = (x - s.x, y - s.y)
+        let a = -(px * s.ux + py * s.uy)
+        let b = px * s.vx + py * s.vy
+        let limit = s.radius + HALF_TILE
+        a > HALF_TILE || b > HALF_TILE || px * px + py * py > limit * limit
+    }
+    @inline
+    fn row(s: Wedge, x: simd<f32, 8>, y: simd<f32, 8>) -> (u32, u32) {
+        let px = x - std.simd.f32x8.splat(s.x)
+        let py = y - std.simd.f32x8.splat(s.y)
+        let a = std.simd.f32x8.splat(0.0) - (px * std.simd.f32x8.splat(s.ux) + py * std.simd.f32x8.splat(s.uy))
+        let b = px * std.simd.f32x8.splat(s.vx) + py * std.simd.f32x8.splat(s.vy)
+        let ab = std.simd.f32x8.max(a, b)
+        let d2 = px * px + py * py
+        let far = s.radius + HALF_PIXEL
+        let deep = s.radius - HALF_PIXEL
+        let deep_sq = if deep >= 0.0 { deep * deep } else { -1.0 }
+        let touched = (ab < std.simd.f32x8.splat(HALF_PIXEL)).bitmask() & (d2 < std.simd.f32x8.splat(far * far)).bitmask()
+        let covered = (ab <= std.simd.f32x8.splat(-HALF_PIXEL)).bitmask() & (d2 <= std.simd.f32x8.splat(deep_sq)).bitmask()
+        (touched, covered)
+    }
+    @inline
+    fn samples(s: Wedge, px: f32, py: f32, old: u64) -> u64 {
+        let px0 = std.simd.f32x8.splat(px - s.x)
+        let py0 = std.simd.f32x8.splat(py - s.y)
+        let zero = std.simd.f32x8.splat(0.0)
+        let r_sq = std.simd.f32x8.splat(s.radius * s.radius)
+        let new = old
+        for i in 0..8 {
+            if (old >> (i * 8)) & 0xff == 0xff { continue }
+            let qx = px0 + std.simd.f32x8.load_slice(SAMPLE_X, i * 8)
+            let qy = py0 + std.simd.f32x8.load_slice(SAMPLE_Y, i * 8)
+            let a = qx * std.simd.f32x8.splat(s.ux) + qy * std.simd.f32x8.splat(s.uy)
+            let b = qx * std.simd.f32x8.splat(s.vx) + qy * std.simd.f32x8.splat(s.vy)
+            let hit = (a >= zero).bitmask() & (b <= zero).bitmask() & (qx * qx + qy * qy <= r_sq).bitmask()
+            new |= hit.to_u64() << (i * 8)
+        }
+        new
+    }
 }
 
 /// Adds a shape to the ink.
@@ -255,15 +360,10 @@ fn Layer.stamp<S: Shape + std.Copy>(mut l: Layer, canvas: Canvas, shape: S) {
     if x0 >= x1 || y0 >= y1 { return }
     let lanes = std.simd.f32x8.from_array([0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5])
     let eight = std.simd.f32x8.splat(8.0)
-    let far = std.simd.f32x8.splat(HALF_PIXEL)
-    let deep = std.simd.f32x8.splat(-HALF_PIXEL)
     for row in y0 / 16..(y1 + 15) / 16 {
         for column in x0 / 16..(x1 + 15) / 16 {
             let (tile_x, tile_y) = (column * 16, row * 16)
-            let middle = shape.distances(
-                std.simd.f32x8.splat(tile_x.to_f32() + 8.0), std.simd.f32x8.splat(tile_y.to_f32() + 8.0),
-            ).lane(0)
-            if middle > HALF_TILE { continue }
+            if shape.far_tile(tile_x.to_f32() + 8.0, tile_y.to_f32() + 8.0) { continue }
             let slot = l.slot(canvas, row * COLUMNS + column)
             // The columns of this tile that are inside the box, one bit each.
             let skip = if x0 > tile_x { x0 - tile_x } else { 0 }
@@ -274,36 +374,33 @@ fn Layer.stamp<S: Shape + std.Copy>(mut l: Layer, canvas: Canvas, shape: S) {
             let changed = false
             let masks = l.masks.slice_mut(slot * TILE_PIXELS, (slot + 1) * TILE_PIXELS)
             let full = l.full.slice_mut(slot * 16, (slot + 1) * 16)
-            let xs: [f32] = l.sample_x
-            let ys: [f32] = l.sample_y
             let near_x = std.simd.f32x8.splat(tile_x.to_f32()) + lanes
             for y in from..to {
-                let middle_y = std.simd.f32x8.splat((tile_y + y).to_f32() + 0.5)
-                let a = shape.distances(near_x, middle_y)
-                let b = shape.distances(near_x + eight, middle_y)
-                let touched = ((a < far).bitmask() | (b < far).bitmask() << 8) & inside_box & ~full[y].to_u32()
+                let py = (tile_y + y).to_f32() + 0.5
+                let middle_y = std.simd.f32x8.splat(py)
+                let (ta, ca) = shape.row(near_x, middle_y)
+                let (tb, cb) = shape.row(near_x + eight, middle_y)
+                let touched = (ta | tb << 8) & inside_box & ~full[y].to_u32()
                 if touched == 0 { continue }
                 if l.role == Role.Masked { touched &= l.cover.shown(tile_x, tile_y + y) }
-                let covered = ((a <= deep).bitmask() | (b <= deep).bitmask() << 8) & touched
+                let covered = (ca | cb << 8) & touched
+                let partial = touched & ~covered
                 let line = y * 16
                 let filled = covered
-                let left_over = touched
-                while left_over != 0 {
-                    let x = left_over.trailing_zeros().to_u64()
-                    left_over &= left_over - 1
-                    let old = masks[line + x]
-                    let new = old
-                    if (covered >> x.to_u32()) & 1 == 1 {
-                        new = FULL
-                    } else {
-                        let px = std.simd.f32x8.splat((tile_x + x).to_f32() + 0.5)
-                        for i in 0..8 {
-                            let hit = shape.distances(
-                                px + std.simd.f32x8.load_slice(xs, i * 8), middle_y + std.simd.f32x8.load_slice(ys, i * 8),
-                            ) <= std.simd.f32x8.splat(0.0)
-                            new |= hit.bitmask().to_u64() << (i * 8)
-                        }
+                if covered != 0 {
+                    changed = true
+                    let bits = covered
+                    while bits != 0 {
+                        let x = bits.trailing_zeros().to_u64()
+                        bits &= bits - 1
+                        masks[line + x] = FULL
                     }
+                }
+                while partial != 0 {
+                    let x = partial.trailing_zeros().to_u64()
+                    partial &= partial - 1
+                    let old = masks[line + x]
+                    let new = shape.samples((tile_x + x).to_f32() + 0.5, py, old)
                     if new == FULL { filled |= 1u32 << x.to_u32() }
                     if new != old {
                         masks[line + x] = new

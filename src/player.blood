@@ -120,10 +120,9 @@ priv fn Player.begin(mut p: Player, s: Stroke) {
 /// Moves the pen on until it has drawn `length` pixels, or everything.
 priv fn Player.draw(mut p: Player, s: Stroke, length: f64) {
     let all = length == std.f64.INFINITY
-    // Two pieces of a line can disagree with the whole line about a sample on its edge. The finished stroke is always
-    // drawn as a whole, so that it is the same however often one looked. Before that, a round end can also stick
-    // out past a corner that has been cut off, where the next frame has no ink.
-    if p.drawn >= 0.0 && (all || (s.round_cap && !p.plain)) {
+    // Two pieces of a flat-ended or cut-corner line can disagree with the whole line about a sample on its edge,
+    // and a round end can stick out past a cut corner. Plain round-cap capsules keep `a` and `d` fixed across frames.
+    if p.drawn >= 0.0 && !p.plain && (all || s.round_cap) {
         p.layer.wipe()
         p.drawn = NOTHING
     }
