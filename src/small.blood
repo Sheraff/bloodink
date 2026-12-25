@@ -33,7 +33,8 @@ fn load_small(from: [u8], at: u64, stride: u64) -> simd<u8, 16> {
 fn store_small(v: simd<u8, 16>, mut to: [u8], at: u64, stride: u64) {
     let a = v.to_array()
     for y in 0..4 {
-        for x in 0..4 { to[at + y * stride + x] = a[y * 4 + x] }
+        let row = at + y * stride
+        std.slice.copy_from(mut to[row..row + 4], a[y * 4..y * 4 + 4])
     }
 }
 
@@ -54,10 +55,13 @@ priv fn zip_low(p: simd<i16, 8>, q: simd<i16, 8>) -> simd<i16, 8> {
 }
 
 @inline
-priv fn zip_high(p: simd<i16, 8>, q: simd<i16, 8>) -> simd<i16, 8> {
-    let (a, b) = (p.to_array(), q.to_array())
-    std.simd.i16x8.from_array([a[4], b[4], a[5], b[5], a[6], b[6], a[7], b[7]])
+priv fn high_half(v: simd<i16, 8>) -> simd<i16, 8> {
+    let a = v.to_array()
+    std.simd.i16x8.from_array([a[4], a[5], a[6], a[7], a[0], a[1], a[2], a[3]])
 }
+
+@inline
+priv fn zip_high(p: simd<i16, 8>, q: simd<i16, 8>) -> simd<i16, 8> { zip_low(high_half(p), high_half(q)) }
 
 @inline
 @overflow(wrap)
@@ -81,8 +85,8 @@ fn effort(source: simd<u8, 16>, guess: simd<u8, 16>) -> i32 {
     let zero = std.simd.i16x8.splat(0)
     let one = std.simd.i16x8.splat(1)
     let (sum, rest) = (a + b, a - b)
-    let total = std.simd.i16x8.max(sum, zero - sum).madd(one) + std.simd.i16x8.max(rest, zero - rest).madd(one)
-    total.reduce_add() / 2
+    let total = std.simd.i16x8.max(sum, zero - sum) + std.simd.i16x8.max(rest, zero - rest)
+    total.madd(one).reduce_add() / 2
 }
 
 priv struct Rows { a: simd<i32, 4>, b: simd<i32, 4>, c: simd<i32, 4>, d: simd<i32, 4> }
@@ -157,30 +161,82 @@ fn code_small_block(source: simd<u8, 16>, guess: simd<u8, 16>, q: Quantizer, mut
     (first, any)
 }
 
+@inline
+@overflow(wrap)
+priv fn rebuild_rows(guess: simd<u8, 16>, r: Rows) -> simd<u8, 16> {
+    // The order of the directions matters here, because of the rounding.
+    let inv = r.turned().inverse().turned().inverse()
+    let half = std.simd.i32x4.splat(32)
+    let six = std.simd.i32x4.splat(6)
+    let was = guess.to_array()
+    let out = [0u8; 16]
+    for (y, row) in [(0u64, inv.a), (4, inv.b), (8, inv.c), (12, inv.d)] {
+        let more = ((row + half) >> six).to_array()
+        for x in 0..4 { out[y + x] = clip(was[y + x].to_i32() + more[x]) }
+    }
+    std.simd.u8x16.from_array(out)
+}
+
+/// Transforms, quantizes, and immediately rebuilds a 4 by 4 block whose average is not kept separate.
+@overflow(wrap)
+fn code_and_rebuild_small_block(source: simd<u8, 16>, guess: simd<u8, 16>, q: Quantizer, mut levels: [i32]) -> (bool, simd<u8, 16>) {
+    if (source == guess).bitmask() == 0xffff {
+        std.slice.fill(mut levels, 0)
+        return (false, guess)
+    }
+    let d = difference(source, guess).to_array()
+    let rows = Rows {
+        a: std.simd.i32x4.from_array([d[0].to_i32(), d[1].to_i32(), d[2].to_i32(), d[3].to_i32()])
+        b: std.simd.i32x4.from_array([d[4].to_i32(), d[5].to_i32(), d[6].to_i32(), d[7].to_i32()])
+        c: std.simd.i32x4.from_array([d[8].to_i32(), d[9].to_i32(), d[10].to_i32(), d[11].to_i32()])
+        d: std.simd.i32x4.from_array([d[12].to_i32(), d[13].to_i32(), d[14].to_i32(), d[15].to_i32()])
+    }
+    let f = rows.forward().turned().forward().turned()
+    let zero = std.simd.i32x4.splat(0)
+    let round = std.simd.i32x4.splat(q.round)
+    let shift = std.simd.i32x4.splat(q.shift)
+    let sa = (std.simd.i32x4.max(f.a, zero - f.a) * std.simd.i32x4.load_slice(q.divide, 0) + round) >> shift
+    let sb = (std.simd.i32x4.max(f.b, zero - f.b) * std.simd.i32x4.load_slice(q.divide, 4) + round) >> shift
+    let sc = (std.simd.i32x4.max(f.c, zero - f.c) * std.simd.i32x4.load_slice(q.divide, 8) + round) >> shift
+    let sd = (std.simd.i32x4.max(f.d, zero - f.d) * std.simd.i32x4.load_slice(q.divide, 12) + round) >> shift
+    let any = ((sa | sb | sc | sd) > zero).bitmask() != 0
+    if !any {
+        std.slice.fill(mut levels, 0)
+        return (false, guess)
+    }
+    let qa = std.simd.i32x4.select(f.a < zero, zero - sa, sa)
+    let qb = std.simd.i32x4.select(f.b < zero, zero - sb, sb)
+    let qc = std.simd.i32x4.select(f.c < zero, zero - sc, sc)
+    let qd = std.simd.i32x4.select(f.d < zero, zero - sd, sd)
+    let out = [0i32; 16]
+    qa.store_slice(mut out, 0)
+    qb.store_slice(mut out, 4)
+    qc.store_slice(mut out, 8)
+    qd.store_slice(mut out, 12)
+    for i in 0..16 { levels[i] = out[ZIGZAG[i].to_u64()] }
+    let rebuilt = rebuild_rows(guess, Rows {
+        a: qa * std.simd.i32x4.load_slice(q.multiply, 0)
+        b: qb * std.simd.i32x4.load_slice(q.multiply, 4)
+        c: qc * std.simd.i32x4.load_slice(q.multiply, 8)
+        d: qd * std.simd.i32x4.load_slice(q.multiply, 12)
+    })
+    (true, rebuilt)
+}
+
 /// What a decoder makes of a guess and levels, of which there are none unless `any`. `average` is the lowest frequency if it
 /// was left out, already dequantized.
 @overflow(wrap)
 fn rebuild_small_block(guess: simd<u8, 16>, q: Quantizer, levels: [i32], any: bool, average: i32) -> simd<u8, 16> {
     if !any && average == 0 { return guess }
     let b = [0i32; 16]
-    if any {
+    if any && levels.len() >= 16 {
         for i in 0..16 {
             let place = ZIGZAG[i].to_u64()
             b[place] = levels[i] * q.multiply[place]
         }
     }
     b[0] += average
-    // The order of the directions matters here, because of the rounding.
-    let r = Rows.of(b).turned().inverse().turned().inverse()
-    let half = std.simd.i32x4.splat(32)
-    let six = std.simd.i32x4.splat(6)
-    let was = guess.to_array()
-    let out = [0u8; 16]
-    for (y, row) in [(0u64, r.a), (4, r.b), (8, r.c), (12, r.d)] {
-        let more = ((row + half) >> six).to_array()
-        for x in 0..4 { out[y + x] = clip(was[y + x].to_i32() + more[x]) }
-    }
-    std.simd.u8x16.from_array(out)
+    rebuild_rows(guess, Rows.of(b))
 }
 
 /// The squared differences of the four quarters of a block, luma and chroma together.
@@ -201,6 +257,17 @@ fn quarter_distances(a: [u8], b: [u8]) -> [u32; 4] {
         out[half * 2 + 1] = (s[4] + s[5] + s[6] + s[7] + t[2] + t[3] + t[6] + t[7]).to_u32()
     }
     out
+}
+
+/// Whether `a[from..to]` equals `b[from..to]`, for a range whose length is a multiple of 32.
+@inline
+fn bytes_equal_32(a: [u8], b: [u8], from: u64, to: u64) -> bool {
+    let at = from
+    while at < to {
+        if (std.simd.u8x32.load_slice(a, at) == std.simd.u8x32.load_slice(b, at)).bitmask() != 0xffff_ffff { return false }
+        at += 32
+    }
+    true
 }
 
 /// The squared differences of `a` and `b` between two places that are a multiple of 16 apart.
@@ -255,8 +322,9 @@ fn Edge.allows(e: Edge, mode: u64) -> bool {
 @inline
 fn Edge.guess(e: Edge, mode: u64) -> simd<u8, 16> {
     if mode == AVERAGE.to_u64() { return std.simd.u8x16.splat(e.average()) }
-    e.plain.swizzle(std.simd.u8x16.load_slice(PICKS, mode * 48))
-        | e.pairs.swizzle(std.simd.u8x16.load_slice(PICKS, mode * 48 + 16))
+    if mode <= 1 { return e.plain.swizzle(std.simd.u8x16.load_slice(PICKS, mode * 48)) }
+    if mode <= 4 { return e.smooth.swizzle(std.simd.u8x16.load_slice(PICKS, mode * 48 + 32)) }
+    e.pairs.swizzle(std.simd.u8x16.load_slice(PICKS, mode * 48 + 16))
         | e.smooth.swizzle(std.simd.u8x16.load_slice(PICKS, mode * 48 + 32))
 }
 

@@ -68,7 +68,13 @@ fn Video.code_from_neighbours(mut v: Video, tile: u64, kind: u32, white: bool) {
                 let at = ORDER[i].to_u64() * 16
                 if any_level(v.levels.view_of()[at..at + 16]) { luma |= 1u32 << (i / 4).to_u32() }
             }
-            let chroma = v.code_chroma(tile, FIRST)
+            let chroma = if tint_cost == 0 {
+                let out = v.now.edit(tile)
+                std.slice.copy_from(mut out[CB..BLOCK_BYTES], v.guess.view_of()[CB..BLOCK_BYTES])
+                0u32
+            } else {
+                v.code_chroma(tile, FIRST)
+            }
             v.bits.unsigned(kind)
             for i in 0..16 {
                 let part = ORDER[i].to_u64()
@@ -91,11 +97,17 @@ fn Video.code_from_neighbours(mut v: Video, tile: u64, kind: u32, white: bool) {
     v.guess_whole(tile, whole)
     let scale = if kind == 0 { FIRST } else { NEXT }
     let details = v.code_whole(tile, scale)
-    let chroma = v.code_chroma(tile, scale)
+    let chroma = if tint_cost == 0 {
+        let out = v.now.edit(tile)
+        std.slice.copy_from(mut out[CB..BLOCK_BYTES], v.guess.view_of()[CB..BLOCK_BYTES])
+        0u32
+    } else {
+        v.code_chroma(tile, scale)
+    }
     if white && !v.is_white(tile) {
         scale = FINE
         details = v.code_whole(tile, scale)
-        chroma = v.code_chroma(tile, scale)
+        chroma = if tint_cost == 0 { 0u32 } else { v.code_chroma(tile, scale) }
     }
     v.bits.unsigned(kind + 1 + whole + chroma * 4 + (if details { 12 } else { 0 }))
     v.bits.unsigned(tint)
@@ -243,8 +255,7 @@ priv fn Video.code_small(mut v: Video, tile: u64, limit: i32) -> i32 {
         if cost >= limit { return cost }
         let q = v.quantizers[FIRST]
         let levels = v.levels.items.slice_mut(part * 16, part * 16 + 16)
-        let (_, any) = code_small_block(source, guess, q, mut levels, false)
-        let shown = rebuild_small_block(guess, q, levels, any, 0)
+        let (_, shown) = code_and_rebuild_small_block(source, guess, q, mut levels)
         let out = v.now.edit(tile)
         store_small(shown, mut out, corner, 16)
     }
