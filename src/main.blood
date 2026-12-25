@@ -136,7 +136,15 @@ pub fn animate(mut player: Player) -> (std.bytes.Bytes, std.bytes.Bytes) {
     (move gif.out, video.to_mp4())
 }
 
-priv fn animate_folder(from: str, to: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Stop, std.sys.IoError } {
+priv fn animate_one(from: str, to: str, name: str) needs { std.sys.Fs } fails { Stop, std.sys.IoError } {
+    let player = Player.new(read_drawing(std.path.join(from, "$name.svg"))?)
+    let (gif, mp4) = animate(mut player)
+    // The GIF last: once it is there, both are.
+    std.sys.Fs.write_atomic(std.path.join(to, "$name.mp4"), mp4)?
+    std.sys.Fs.write_atomic(std.path.join(to, "$name.gif"), gif)?
+}
+
+priv fn animate_folder(from: str, to: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { Stop, std.sys.IoError } {
     let missing: Vec<str> = []
     for entry in std.sys.Fs.list(from)? {
         if !entry.name.ends_with(".svg") { continue }
@@ -147,12 +155,21 @@ priv fn animate_folder(from: str, to: str) needs { std.sys.Fs, std.sys.Stdio, st
     missing.sort()
     std.sys.Stdio.write_out("animations: ${missing.len()} to make\n")?
     let start = std.sys.Clock.now()
-    for name in missing {
-        let player = Player.new(read_drawing(std.path.join(from, "$name.svg"))?)
-        let (gif, mp4) = animate(mut player)
-        // The GIF last: once it is there, both are.
-        std.sys.Fs.write_atomic(std.path.join(to, "$name.mp4"), mp4)?
-        std.sys.Fs.write_atomic(std.path.join(to, "$name.gif"), gif)?
+    if missing.len() == 1 {
+        animate_one(from, to, missing[0])?
+    } else {
+        let errors = std.tasks.par_map_dynamic(missing, 1) { name =>
+            try {
+                animate_one(from, to, name)?
+                Option<Stop>.None
+            } catch {
+                Stop { text, code } => Option<Stop>.Some(Stop { text, code }),
+                std.sys.IoError { path, .. } => Option<Stop>.Some(Stop { text: "input or output failed ($path)", code: 1 }),
+            }
+        }
+        for err in errors {
+            if err is .Some(stop) { fail Stop { text: stop.text.clone(), code: stop.code } }
+        }
     }
     let ms = (std.sys.Clock.now() - start) / 1_000_000
     std.sys.Stdio.write_out("animations: done in $ms ms\n")?
@@ -166,7 +183,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
             if every == 0 || args.len() > 3 { fail Stop { text: USAGE.clone(), code: 2 } }
             write_frames(args[1], every)?
         } else if args.len() == 2 {
-            animate_folder(args[0], args[1])?
+            provide { std.tasks.PoolTasks } { animate_folder(args[0], args[1])? }
         } else {
             fail Stop { text: USAGE.clone(), code: 2 }
         }
