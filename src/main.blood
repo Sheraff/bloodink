@@ -164,7 +164,7 @@ priv fn animate_folder(from: str, to: str) needs { std.sys.Fs, std.sys.Stdio, st
                 Option<Stop>.None
             } catch {
                 Stop { text, code } => Option<Stop>.Some(Stop { text, code }),
-                std.sys.IoError { path, .. } => Option<Stop>.Some(Stop { text: "input or output failed ($path)", code: 1 }),
+                std.sys.IoError { kind, path } => Option<Stop>.Some(Stop { text: "$path: ${kind.message()}", code: 1 }),
             }
         }
         for err in errors {
@@ -193,8 +193,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
             std.sys.Stdio.eprintln(text)
             code
         },
-        std.sys.IoError { path, .. } => {
-            std.sys.Stdio.eprintln("input or output failed ($path)")
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("$path: ${kind.message()}")
             1
         },
     }

@@ -116,7 +116,7 @@ pub fn Path.parse(d: [u8]) -> Path fails { BadPath } {
         let from = if relative { pen } else { zero }
         let kind = if relative { command - 32 } else { command }
         // After a closed shape, drawing goes on from where it started, as a new one.
-        if kind != 'M' && kind != 'Z' && path.steps[path.steps.len() - 1] == Step.Close {
+        if kind != 'M' && kind != 'Z' && path.steps[path.steps.len() - 1] == .Close {
             path.steps.push(.Move)
             path.points.push(start)
         }
@@ -241,7 +241,7 @@ pub fn Trail.follow(mut t: Trail, path: Path, place: Transform, tolerance: f64 =
     let pen = Point { x: 0.0, y: 0.0 }
     let start = pen
     for step in path.steps {
-        if step != Step.Move { t.drawn[t.drawn.len() - 1] = true }
+        if step != .Move { t.drawn[t.drawn.len() - 1] = true }
         match step {
             .Move => {
                 pen = place.apply(path.points[at])
