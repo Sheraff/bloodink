@@ -50,7 +50,7 @@ test "numbers need no separators" {
         Point { x: 14.0, y: 19.0 }, Point { x: 14.0, y: 14.0 }, Point { x: 0.0, y: 14.0 }, Point { x: 0.0, y: 0.0 }
     ]
     assert path.points == want
-    assert path.steps[path.steps.len() - 1] == Step.Close
+    assert path.steps[path.steps.len() - 1] == .Close
 }
 
 test "smooth curves mirror the last control point" {

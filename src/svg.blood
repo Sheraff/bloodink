@@ -282,11 +282,11 @@ pub fn Drawing.parse(d: [u8]) -> Drawing fails { Unsupported } {
                 pen, place: tag.place(d)?, color, start, end: start + time[1].to_u64(), filled
                 round_cap: !tag.has(d, "stroke-linecap", "butt")
                 join: if tag.has(d, "stroke-linejoin", "miter") {
-                    Join.Miter
+                    .Miter
                 } else if tag.has(d, "stroke-linejoin", "bevel") {
-                    Join.Bevel
+                    .Bevel
                 } else {
-                    Join.Round
+                    .Round
                 }
             }
             if tag.has(d, "stroke-linecap", "square") { fail Unsupported { why: "a square pen" } }

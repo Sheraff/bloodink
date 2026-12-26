@@ -92,7 +92,7 @@ priv fn Player.begin(mut p: Player, s: Stroke) {
         p.trail.follow(pen.path, place)
         p.layer.role = .Filled
     }
-    if p.layer.role != Role.Free {
+    if p.layer.role != .Free {
         p.layer.cover.fill(p.trail)
         let c = p.layer.cover
         let inside = Area {
@@ -101,8 +101,8 @@ priv fn Player.begin(mut p: Player, s: Stroke) {
             right: std.num.min(area.right, std.num.max(c.left + c.width.to_i64(), 0).to_u64())
             bottom: std.num.min(area.bottom, std.num.max(c.top + c.height.to_i64(), 0).to_u64())
         }
-        if p.layer.role == Role.Masked { area = inside }
-        if p.layer.role == Role.Filled && inside.left < inside.right && inside.top < inside.bottom {
+        if p.layer.role == .Masked { area = inside }
+        if p.layer.role == .Filled && inside.left < inside.right && inside.top < inside.bottom {
             for row in inside.top / 16..(inside.bottom + 15) / 16 {
                 for column in inside.left / 16..(inside.right + 15) / 16 { let _ = p.layer.slot(p.canvas, row * COLUMNS + column) }
             }
@@ -200,8 +200,8 @@ priv fn Trail.bend(t: Trail, a: u64, b: u64, c: u64) -> (f32, (f32, f32), (f32, 
 priv fn has_tip(open: f32) -> bool { open * MITER_LIMIT * MITER_LIMIT >= 2.0 }
 
 priv fn Player.has_cut_corners(p: Player, join: Join) -> bool {
-    if join == Join.Round { return false }
-    if join == Join.Bevel { return true }
+    if join == .Round { return false }
+    if join == .Bevel { return true }
     for shape in 0..p.trail.closed.len() {
         let (first, end) = (p.trail.starts[shape], p.trail.starts[shape + 1])
         if end - first < 3 { continue }
@@ -215,7 +215,7 @@ priv fn Player.has_cut_corners(p: Player, join: Join) -> bool {
 
 /// Fills the gap on the outside of the bend at point `b`, on the way from `a` to `c`.
 priv fn Player.joint(mut p: Player, join: Join, a: u64, b: u64, c: u64) {
-    let round = !p.trail.corners[b] || join == Join.Round
+    let round = !p.trail.corners[b] || join == .Round
     // Lines with round ends have filled it already.
     if round && p.plain { return }
     let (x, y) = (p.trail.xs[b], p.trail.ys[b])
@@ -227,7 +227,7 @@ priv fn Player.joint(mut p: Player, join: Join, a: u64, b: u64, c: u64) {
     let r = if u.0 * v.1 - u.1 * v.0 > 0.0 { p.radius } else { -p.radius }
     let (x1, y1) = (u.1 * r, -u.0 * r)
     let (x2, y2) = (v.1 * r, -v.0 * r)
-    let (tip_x, tip_y) = if join == Join.Miter && has_tip(open) { ((x1 + x2) / open, (y1 + y2) / open) } else { (x2, y2) }
+    let (tip_x, tip_y) = if join == .Miter && has_tip(open) { ((x1 + x2) / open, (y1 + y2) / open) } else { (x2, y2) }
     p.layer.stamp(p.canvas, Convex.around([x, x + x1, x + tip_x, x + x2], [y, y + y1, y + tip_y, y + y2]))
 }
 

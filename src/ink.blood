@@ -382,7 +382,7 @@ fn Layer.stamp<S: Shape + std.Copy>(mut l: Layer, canvas: Canvas, shape: S) {
                 let (tb, cb) = shape.row(near_x + eight, middle_y)
                 let touched = (ta | tb << 8) & inside_box & ~full[y].to_u32()
                 if touched == 0 { continue }
-                if l.role == Role.Masked { touched &= l.cover.shown(tile_x, tile_y + y) }
+                if l.role == .Masked { touched &= l.cover.shown(tile_x, tile_y + y) }
                 let covered = (ca | cb << 8) & touched
                 let partial = touched & ~covered
                 let line = y * 16
@@ -447,7 +447,7 @@ fn Layer.paint(mut l: Layer, mut canvas: Canvas, color: u32, opacity: u32, mut d
         let out = canvas.pixels.edit(tile)
         let alphas = [0u32; 256]
         for i in 0..256 { alphas[i] = ((masks[i].popcount() * 255 + 32) >> 6).to_u32() }
-        if l.role != Role.Free { l.cover.apply(mut alphas, left, top, l.role == Role.Masked, opacity) }
+        if l.role != .Free { l.cover.apply(mut alphas, left, top, l.role == .Masked, opacity) }
         let changed = 0u32
         for i in 0..256 {
             let new = blend(under[i], color, alphas[i])
