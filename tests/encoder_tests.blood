@@ -25,6 +25,25 @@ test "coefficients become the bits they should" {
     assert w.bytes.view_of().eq(want)
 }
 
+test "coefficients are found wherever they are" {
+    let state = 6u64
+    for round in 0..300 {
+        let count: u64 = if round % 3 == 0 { 4 } else { 14 + round % 3 }
+        let levels = [0i32; 16]
+        let want = 0u32
+        let bytes = random_bytes(mut state, count)
+        for i in 0..count {
+            let b = bytes[i]
+            // One in four, so that there are long runs of zeros too.
+            if b % 4 == 0 {
+                levels[i] = b.to_i32() - 130
+                want |= 1u32 << i.to_u32()
+            }
+        }
+        assert used_places(levels[0..count]) == want
+    }
+}
+
 @overflow(wrap)
 priv fn shuffled(state: u64) -> u64 { state * 6_364_136_223_846_793_005 + 1_442_695_040_888_963_407 }
 

@@ -120,13 +120,7 @@ priv fn Tag.has(tag: Tag, d: [u8], name: str, value: str) -> bool {
 priv fn Tag.only(tag: Tag, d: [u8], known: [str]) fails { Unsupported } {
     for s in tag.names {
         let raw = d[s.from..s.to]
-        let ok = false
-        for name in known {
-            if raw.eq(name) {
-                ok = true
-                break
-            }
-        }
+        let ok = for name in known { if raw.eq(name) { break true } } else { false }
         if !ok { fail Unsupported { why: "<${text_of(d, tag.name)} ${text_of(d, s)}>" } }
     }
 }
@@ -136,7 +130,7 @@ priv fn read_numbers(d: [u8], s: Span, mut out: [f64]) fails { Unsupported } {
     let text = d[s.from..s.to]
     let n = Numbers { at: 0 }
     try {
-        for i in 0..out.len() { out[i] = n.next(text)? }
+        for x in mut out { x = n.next(text)? }
         n.skip(text)
         if n.at < text.len() { fail BadPath { at: n.at } }
     } catch {

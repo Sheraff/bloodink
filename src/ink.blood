@@ -114,7 +114,7 @@ fn Layer.wipe(mut l: Layer) {
     for slot in 0..l.tile_of.len() { l.refresh(slot) }
 }
 
-@inline
+@inline(always)
 fn Layer.refresh(mut l: Layer, slot: u64) {
     if !l.is_fresh[slot] {
         l.is_fresh[slot] = true
@@ -195,12 +195,12 @@ fn Convex.around(xs: [f32; 4], ys: [f32; 4]) -> Convex {
     shape
 }
 
-@inline
+@inline(always)
 priv fn clamp8(v: simd<f32, 8>, low: simd<f32, 8>, high: simd<f32, 8>) -> simd<f32, 8> {
     std.simd.f32x8.min(std.simd.f32x8.max(v, low), high)
 }
 
-@inline
+@inline(always)
 priv fn Capsule.dist_sq(s: Capsule, ux: simd<f32, 8>, uy: simd<f32, 8>) -> simd<f32, 8> {
     let t = clamp8(
         std.simd.f32x8.fma(ux, std.simd.f32x8.splat(s.idx), uy * std.simd.f32x8.splat(s.idy)),
@@ -211,7 +211,7 @@ priv fn Capsule.dist_sq(s: Capsule, ux: simd<f32, 8>, uy: simd<f32, 8>) -> simd<
     std.simd.f32x8.fma(ex, ex, ey * ey)
 }
 
-@inline
+@inline(always)
 priv fn Convex.outside(s: Convex, x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> {
     let most = std.simd.f32x8.splat(-1.0e9)
     for i in 0..4 {
@@ -239,7 +239,7 @@ impl Shape for Capsule {
         let r = s.radius
         (std.num.min(x0, x1) - r, std.num.min(y0, y1) - r, std.num.max(x0, x1) + r, std.num.max(y0, y1) + r)
     }
-    @inline
+    @inline(always)
     fn far_tile(s: Capsule, x: f32, y: f32) -> bool {
         let (ux, uy) = (x - s.ax, y - s.ay)
         let t = std.num.clamp(ux * s.idx + uy * s.idy, s.from, s.to)
@@ -247,12 +247,12 @@ impl Shape for Capsule {
         let limit = s.radius + HALF_TILE
         ex * ex + ey * ey > limit * limit
     }
-    @inline
+    @inline(always)
     fn row(s: Capsule, x: simd<f32, 8>, y: simd<f32, 8>) -> (u32, u32) {
         let d2 = s.dist_sq(x - std.simd.f32x8.splat(s.ax), y - std.simd.f32x8.splat(s.ay))
         ((d2 < std.simd.f32x8.splat(s.far_sq)).bitmask(), (d2 <= std.simd.f32x8.splat(s.deep_sq)).bitmask())
     }
-    @inline
+    @inline(always)
     fn samples(s: Capsule, px: f32, py: f32, old: u64) -> u64 {
         let ux0 = std.simd.f32x8.splat(px - s.ax)
         let uy0 = std.simd.f32x8.splat(py - s.ay)
@@ -269,18 +269,18 @@ impl Shape for Capsule {
 
 impl Shape for Convex {
     fn box(s: Convex) -> (f32, f32, f32, f32) { (s.left, s.top, s.right, s.bottom) }
-    @inline
+    @inline(always)
     fn far_tile(s: Convex, x: f32, y: f32) -> bool {
         let most = -1.0e9f32
         for i in 0..4 { most = std.num.max(most, x * s.nx[i] + y * s.ny[i] - s.c[i]) }
         most > HALF_TILE
     }
-    @inline
+    @inline(always)
     fn row(s: Convex, x: simd<f32, 8>, y: simd<f32, 8>) -> (u32, u32) {
         let d = s.outside(x, y)
         ((d < std.simd.f32x8.splat(HALF_PIXEL)).bitmask(), (d <= std.simd.f32x8.splat(-HALF_PIXEL)).bitmask())
     }
-    @inline
+    @inline(always)
     fn samples(s: Convex, px: f32, py: f32, old: u64) -> u64 {
         let b0 = std.simd.f32x8.splat(px * s.nx[0] + py * s.ny[0] - s.c[0])
         let b1 = std.simd.f32x8.splat(px * s.nx[1] + py * s.ny[1] - s.c[1])
@@ -305,7 +305,7 @@ impl Shape for Convex {
 
 impl Shape for Wedge {
     fn box(s: Wedge) -> (f32, f32, f32, f32) { (s.x - s.radius, s.y - s.radius, s.x + s.radius, s.y + s.radius) }
-    @inline
+    @inline(always)
     fn far_tile(s: Wedge, x: f32, y: f32) -> bool {
         let (px, py) = (x - s.x, y - s.y)
         let a = -(px * s.ux + py * s.uy)
@@ -313,7 +313,7 @@ impl Shape for Wedge {
         let limit = s.radius + HALF_TILE
         a > HALF_TILE || b > HALF_TILE || px * px + py * py > limit * limit
     }
-    @inline
+    @inline(always)
     fn row(s: Wedge, x: simd<f32, 8>, y: simd<f32, 8>) -> (u32, u32) {
         let px = x - std.simd.f32x8.splat(s.x)
         let py = y - std.simd.f32x8.splat(s.y)
@@ -328,7 +328,7 @@ impl Shape for Wedge {
         let covered = (ab <= std.simd.f32x8.splat(-HALF_PIXEL)).bitmask() & (d2 <= std.simd.f32x8.splat(deep_sq)).bitmask()
         (touched, covered)
     }
-    @inline
+    @inline(always)
     fn samples(s: Wedge, px: f32, py: f32, old: u64) -> u64 {
         let px0 = std.simd.f32x8.splat(px - s.x)
         let py0 = std.simd.f32x8.splat(py - s.y)
@@ -415,7 +415,7 @@ fn Layer.stamp<S: Shape + std.Copy>(mut l: Layer, canvas: Canvas, shape: S) {
 }
 
 /// `color` on top of `under`, as strong as `alpha` out of 255.
-@inline
+@inline(always)
 @overflow(wrap)
 fn blend(under: u32, color: u32, alpha: u32) -> u32 {
     let rest = 255 - alpha

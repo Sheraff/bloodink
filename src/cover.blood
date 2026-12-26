@@ -81,7 +81,7 @@ fn Cover.shown(c: Cover, x: u64, y: u64) -> u32 {
 }
 
 /// Exact `(a * b + 127) / 255` for bytes in `0..=255`.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn mul255(a: u32, b: u32) -> u32 {
     let x = a * b + 128

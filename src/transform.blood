@@ -30,7 +30,7 @@ pub fn Quantizer.new(qp: u64, intra: bool) -> Quantizer {
 }
 
 /// For the averages of averages, which are twice as large.
-@inline
+@inline(always)
 @overflow(wrap)
 fn Quantizer.level_of_average(q: Quantizer, value: i32) -> i32 {
     let size = (value.abs() * q.divide[0] + 2 * q.round) >> (q.shift + 1)

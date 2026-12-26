@@ -48,11 +48,11 @@ struct Palette {
 
 priv const KNOWN: u64 = 4096
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn channel(c: u32, shift: u32) -> i32 { (c >> shift & 0xff).to_i32() }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn color_distance(a: u32, b: u32) -> u32 {
     let r = channel(a, 16) - channel(b, 16)
@@ -113,7 +113,7 @@ fn Palette.of(drawing: Drawing, finished: Canvas) -> Palette {
     for i in 0..inks.len() {
         for step in 1..=steps[i] { colors.push(blend(PAPER, inks[i], (step * 255 / steps[i]).to_u32())) }
     }
-    while colors.len() < COLORS { colors.push(PAPER) }
+    lengthen(mut colors, COLORS, PAPER)
     Palette { colors, known: std.Vec.filled(KNOWN, PAPER << 8) }
 }
 
@@ -130,7 +130,7 @@ priv fn share(c: u32, ink: u32) -> u32 {
     std.num.clamp((dot * 255 / square), 0, 255).to_u32()
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 fn Palette.index(mut p: Palette, c: u32) -> u8 {
     if c == PAPER { return 0 }
@@ -269,7 +269,7 @@ priv fn Gif.frame(mut g: Gif, left: u64, top: u64, right: u64, bottom: u64, all:
 /// Bits from the lowest up, buffered into sub-blocks of up to 255 bytes with their length in front.
 priv struct Pieces { held: u64, count: u64, buf: [u8; 256], len: u64 }
 
-@inline
+@inline(always)
 priv fn Pieces.put(mut p: Pieces, mut out: std.bytes.Bytes, code: u32, size: u64) {
     p.held |= code.to_u64() << p.count
     p.count += size
@@ -297,7 +297,7 @@ priv fn Strings.clear(mut s: Strings) {
     s.count = 34
 }
 
-@inline
+@inline(always)
 priv fn Strings.longer(s: Strings, string: u64, color: u8) -> u64 {
     s.child[string * COLORS + color.to_u64()].to_u64()
 }
@@ -336,7 +336,7 @@ priv fn Gif.compress(mut g: Gif, left: u64, top: u64, right: u64, bottom: u64, a
     for y in top..bottom {
         for column in left / 16..(right + 15) / 16 {
             let from = y % 16 * 16
-            std.slice.copy_from(mut g.row.items.slice_mut(column * 16, column * 16 + 16), g.colors.view(y / 16 * COLUMNS + column)[from..from + 16])
+            std.simd.u8x16.load_slice(g.colors.view(y / 16 * COLUMNS + column), from).store_slice(mut g.row, column * 16)
         }
         let at = left
         while at < right {

@@ -149,11 +149,12 @@ priv fn Video.guess_whole(mut v: Video, tile: u64, mode: u32) {
     let above = v.now.view(if has_above { tile - COLUMNS } else { tile })[240..256]
     let guess = v.guess.items.slice_mut(0, CB)
     if mode == 0 {
-        for y in 0..16 { std.slice.copy_from(mut guess[y * 16..y * 16 + 16], above) }
+        let row = std.simd.u8x16.load_slice(above, 0)
+        for y in 0..16 { row.store_slice(mut guess, y * 16) }
         return
     }
     if mode == 1 {
-        for y in 0..16 { std.slice.fill(mut guess[y * 16..y * 16 + 16], left[y * 16 + 15]) }
+        for y in 0..16 { std.simd.u8x16.splat(left[y * 16 + 15]).store_slice(mut guess, y * 16) }
         return
     }
     let average: u8 = 128

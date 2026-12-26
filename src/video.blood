@@ -234,12 +234,12 @@ priv fn convert(pixels: [u32], mut out: [u8]) {
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 fn clip(v: i32) -> u8 { if v < 0 { 0 } else if v > 255 { 255 } else { v.to_u8() } }
 
 /// Where in the lists above a 4 by 4 block of chroma starts, and its rows.
-@inline
+@inline(always)
 fn chroma_corner(plane: u64, part: u64) -> u64 { CB + plane * 64 + part / 2 * 32 + part % 2 * 4 }
 
 /// Codes the 4 by 4 samples at `at`, with the levels going to `levels[to..to + 16]`. Returns the lowest frequency and
@@ -263,9 +263,7 @@ fn Video.write_scale(mut v: Video, scale: u64) {
 }
 
 priv fn any_level(levels: [i32]) -> bool {
-    let all: i32 = 0
-    for l in levels { all |= l }
-    all != 0
+    (std.simd.i32x16.load_slice(levels, 0) != std.simd.i32x16.splat(0)).bitmask() != 0
 }
 
 /// Codes both chroma parts of the block in `v.source`, predicted by `v.guess`. Returns 0 if they need nothing, 1
