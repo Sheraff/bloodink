@@ -79,12 +79,14 @@ Videos have one keyframe, so jumping to the middle makes a player decode from th
 
 ## Build
 
-Needs Blood 0.0.20 and Clang 16 or later (`$BLOOD_CC` if it is not on `PATH`). The result needs a CPU with AVX2.
+Needs Blood 0.0.23, and Clang 16 or later (`$BLOOD_CC` if it is not on `PATH`) with its LLD. The result needs a CPU with AVX2.
 
 ```sh
-blood build -o bloodink                               # needs glibc 2.34
-blood build --target x86_64-linux-musl -o bloodink    # static, for Alpine; needs musl-dev
+blood build --lto thin -o bloodink                               # needs glibc 2.34
+blood build --lto thin --target x86_64-linux-musl -o bloodink    # static, for Alpine; needs musl-dev
 ```
+
+Without LLD, leave out `--lto thin`, which only makes it 2 to 3% faster.
 
 ## Tests
 

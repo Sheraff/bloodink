@@ -21,17 +21,17 @@ pub fn Tiles.new<T: std.Copy>(blank: [T]) -> Tiles<T> {
     t
 }
 
-@inline
+@inline(always)
 pub fn Tiles.is_blank<T: std.Copy>(t: Tiles<T>, tile: u64) -> bool { t.slot_of[tile] == 0 }
 
-@inline
+@inline(always)
 pub fn Tiles.view<T: std.Copy>(t: Tiles<T>, tile: u64) -> [T] {
     let at = t.slot_of[tile].to_u64() * t.size
     t.items.view_of()[at..at + t.size]
 }
 
 /// The same to write to, with memory of its own from now on.
-@inline
+@inline(always)
 pub fn Tiles.edit<T: std.Copy>(mut t: Tiles<T>, tile: u64) -> [T] {
     if t.slot_of[tile] == 0 { t.claim(tile) }
     let at = t.slot_of[tile].to_u64() * t.size

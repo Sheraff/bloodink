@@ -12,7 +12,7 @@ pub struct BitWriter {
 pub fn BitWriter.new() -> BitWriter { BitWriter { bytes: std.bytes.Bytes.new(), held: 0, count: 0 } }
 
 /// Appends the low `count` bits of `value`, 32 at most.
-@inline
+@inline(always)
 pub fn BitWriter.put(mut w: BitWriter, value: u32, count: u64) {
     w.held = w.held << count | value.to_u64()
     w.count += count
@@ -50,6 +50,15 @@ priv fn BitWriter.code(mut w: BitWriter, entry: u16) { w.put((entry >> 8).to_u32
 /// Which coefficients follow each other from low to high frequency, as places in a 4 by 4 block.
 const ZIGZAG: [u8; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15]
 
+/// Which coefficients are not zero, one bit each. There are 4, or 8 to 16.
+priv fn used_places(levels: [i32]) -> u32 {
+    if levels.len() == 4 { return (std.simd.i32x4.load_slice(levels, 0) != std.simd.i32x4.splat(0)).bitmask() }
+    let zero = std.simd.i32x8.splat(0)
+    // The two halves may overlap.
+    let rest = levels.len() - 8
+    (std.simd.i32x8.load_slice(levels, 0) != zero).bitmask() | (std.simd.i32x8.load_slice(levels, rest) != zero).bitmask() << rest.to_u32()
+}
+
 /// Writes coefficients, given from low to high frequency, and returns how many are not zero.
 /// `nearby` is how many the blocks around this one have on average, which picks the table. The four of
 /// chroma's lowest frequencies have a table of their own.
@@ -57,16 +66,16 @@ pub fn BitWriter.block(mut w: BitWriter, levels: [i32], nearby: u64) -> u64 {
     let found = [0i32; 16]
     let runs = [0u64; 16]
     let total = 0u64
+    let left = used_places(levels)
+    // How many zeros are between the coefficients, and before the first.
+    let zeros = (32 - left.leading_zeros() - left.popcount()).to_u64()
     // From here on, everything goes from high to low frequency.
-    let i = levels.len()
-    while i > 0 {
-        i -= 1
-        if levels[i] != 0 {
-            found[total] = levels[i]
-            total += 1
-        } else if total > 0 {
-            runs[total - 1] += 1
-        }
+    while left != 0 {
+        let place = 31 - left.leading_zeros()
+        left ^= 1u32 << place
+        found[total] = levels[place.to_u64()]
+        runs[total] = (place - (32 - left.leading_zeros())).to_u64()
+        total += 1
     }
     let ones = 0u64
     while ones < total && ones < 3 && (found[ones] == 1 || found[ones] == -1) { ones += 1 }
@@ -101,8 +110,6 @@ pub fn BitWriter.block(mut w: BitWriter, levels: [i32], nearby: u64) -> u64 {
         if suffix == 0 { suffix = 1 }
         if suffix < 6 && size > (3u32 << (suffix - 1).to_u32()) { suffix += 1 }
     }
-    let zeros = 0u64
-    for i in 0..total { zeros += runs[i] }
     if total < levels.len() {
         w.code(if chroma { CHROMA_ZEROS[(total - 1) * 4 + zeros] } else { ZEROS[(total - 1) * 16 + zeros] })
     }
