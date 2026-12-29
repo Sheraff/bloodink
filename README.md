@@ -79,7 +79,7 @@ Videos have one keyframe, so jumping to the middle makes a player decode from th
 
 ## Build
 
-Needs Blood 0.0.25, and Clang 16 or later (`$BLOOD_CC` if it is not on `PATH`) with its LLD. The result needs a CPU with AVX2.
+Needs Blood 0.0.26, and Clang 16 or later (`$BLOOD_CC` if it is not on `PATH`) with its LLD. The result needs a CPU with AVX2.
 
 ```sh
 blood build --lto thin -o bloodink                               # needs glibc 2.34
