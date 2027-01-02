@@ -1,32 +1,22 @@
 /// Blocks of 4 by 4 samples as vectors: what the video encoder spends most of its time on.
 namespace bloodink
 
+/// Sixteen samples as four numbers, one for every four.
+@inline(always)
+priv fn load_fours(from: [u8], at: u64) -> simd<u32, 4> { std.simd.u32x4.from_u8_bits(std.simd.u8x16.load_slice(from, at)) }
+
 /// Sixteen samples, row by row.
 @inline(always)
 fn load_small(from: [u8], at: u64, stride: u64) -> simd<u8, 16> {
-    if stride == 16 {
-        let a = std.simd.u8x16.load_slice(from, at).to_array()
-        let b = std.simd.u8x16.load_slice(from, at + 16).to_array()
-        let c = std.simd.u8x16.load_slice(from, at + 32).to_array()
-        let d = std.simd.u8x16.load_slice(from, at + 48).to_array()
-        std.simd.u8x16.from_array([
-            a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3], c[0], c[1], c[2], c[3], d[0], d[1], d[2], d[3],
-        ])
+    let rows = if stride == 16 {
+        let (a, b, c, d) = (load_fours(from, at), load_fours(from, at + 16), load_fours(from, at + 32), load_fours(from, at + 48))
+        [a.lane(0), b.lane(0), c.lane(0), d.lane(0)]
     } else {
         // Two rows of eight at a time, from the start of the row so as not to read past the end.
-        let from_row = at / 8 * 8
-        let a = std.simd.u8x16.load_slice(from, from_row).to_array()
-        let c = std.simd.u8x16.load_slice(from, from_row + 16).to_array()
-        if at % 8 == 0 {
-            std.simd.u8x16.from_array([
-                a[0], a[1], a[2], a[3], a[8], a[9], a[10], a[11], c[0], c[1], c[2], c[3], c[8], c[9], c[10], c[11],
-            ])
-        } else {
-            std.simd.u8x16.from_array([
-                a[4], a[5], a[6], a[7], a[12], a[13], a[14], a[15], c[4], c[5], c[6], c[7], c[12], c[13], c[14], c[15],
-            ])
-        }
+        let (a, c) = (load_fours(from, at / 8 * 8), load_fours(from, at / 8 * 8 + 16))
+        if at % 8 == 0 { [a.lane(0), a.lane(2), c.lane(0), c.lane(2)] } else { [a.lane(1), a.lane(3), c.lane(1), c.lane(3)] }
     }
+    std.simd.u32x4.from_array(rows).to_u8_bits()
 }
 
 @inline(always)
