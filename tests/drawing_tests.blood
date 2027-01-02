@@ -27,8 +27,6 @@ priv fn ink_of(p: Player) -> f64 {
     sum.to_f64() / 255.0
 }
 
-priv fn close(a: f64, b: f64, by: f64) -> bool { (a - b).abs() <= by }
-
 test "new tiles start with the whole blank tile, even after clearing" {
     let blank = [235u8, 128, 128]
     let tiles = Tiles.new(blank)
@@ -72,7 +70,7 @@ test "curves have the length they should" {
     let trail = Trail.new()
     // A quarter of a circle with radius 100, as good as a cubic gets.
     trail.follow(Path.parse("M100,0C100,55.2285,55.2285,100,0,100")?, Transform {})
-    assert close(trail.lengths[trail.lengths.len() - 1], 157.08, 0.05)
+    std.test.assert_close("quarter circle", trail.lengths[trail.lengths.len() - 1], 157.08, 0.05)
     trail.follow(Path.parse("M0,0L30,40")?, Transform { a: 0.0, b: 2.0, x: 7.0, y: 0.0 })
     assert trail.lengths == [0.0, 100.0]
     assert trail.xs[1] == -73.0 && trail.ys[1] == 60.0
@@ -87,7 +85,7 @@ test "covers have the exact area" {
     let sum = 0u64
     for a in cover.alpha { sum += a.to_u64() }
     // Each pixel is rounded to one of 256 steps.
-    assert close(sum.to_f64() / 255.0, 10.4 * 10.4 + 6.3 * 6.3 - 4.0, 0.2)
+    std.test.assert_close("cover", sum.to_f64() / 255.0, 10.4 * 10.4 + 6.3 * 6.3 - 4.0, 0.2)
 }
 
 test "covers may lie outside the canvas" {
@@ -106,7 +104,7 @@ test "a stroke has the area of a line with round ends" {
     let p = Player.new(drawing_of("<path d=\"M100,100L400,333\" data-l=\"379.9\" stroke=\"#000\" stroke-width=\"8\" data-t=\"0 100\"/>")?)
     p.finish()
     let length = (300.0f64 * 300.0 + 233.0 * 233.0).sqrt()
-    assert close(ink_of(p), length * 8.0 + 16.0 * std.f64.PI, 4.0)
+    std.test.assert_close("round ends", ink_of(p), length * 8.0 + 16.0 * std.f64.PI, 4.0)
     assert pixel(p, 160, 145) == 0
     assert pixel(p, 160, 165) == PAPER
 }
@@ -114,7 +112,7 @@ test "a stroke has the area of a line with round ends" {
 test "flat ends stop at the last point" {
     let p = Player.new(drawing_of("<path d=\"M100,100L200,100\" data-l=\"100\" stroke=\"#000\" stroke-width=\"10\" stroke-linecap=\"butt\" data-t=\"0 100\"/>")?)
     p.finish()
-    assert close(ink_of(p), 1000.0, 0.01)
+    std.test.assert_close("flat ends", ink_of(p), 1000.0, 0.01)
     // The ends of a wide pen are flat after a bend, too.
     p = Player.new(drawing_of("<path d=\"M100,100c0,100,50,150,100,150\" data-l=\"181\" stroke=\"#000\" stroke-width=\"60\" stroke-linecap=\"butt\" data-t=\"0 100\"/>")?)
     p.finish()
@@ -130,9 +128,9 @@ test "corners are as sharp as asked for" {
         areas.push(ink_of(p))
     }
     // Two lines share a quarter of a square, and the corner adds its own shape.
-    assert close(areas[0], 3900.0 + 25.0 * std.f64.PI, 1.0)
-    assert close(areas[1], 3900.0 + 100.0, 1.0)
-    assert close(areas[2], 3900.0 + 50.0, 1.0)
+    std.test.assert_close("round corner", areas[0], 3900.0 + 25.0 * std.f64.PI, 1.0)
+    std.test.assert_close("miter corner", areas[1], 3900.0 + 100.0, 1.0)
+    std.test.assert_close("bevel corner", areas[2], 3900.0 + 50.0, 1.0)
 }
 
 test "a pen that never moves leaves no ink" {
@@ -147,9 +145,9 @@ test "the pen slows down towards the end" {
     assert ink_of(p) == 0.0 && p.dirty.is_empty()
     p.seek(150)
     // Half the time is three quarters of the way.
-    assert close(ink_of(p), 300.0 * 8.0 + 16.0 * std.f64.PI, 1.0)
+    std.test.assert_close("halfway", ink_of(p), 300.0 * 8.0 + 16.0 * std.f64.PI, 1.0)
     p.seek(200)
-    assert close(ink_of(p), 400.0 * 8.0 + 16.0 * std.f64.PI, 1.0)
+    std.test.assert_close("at the end", ink_of(p), 400.0 * 8.0 + 16.0 * std.f64.PI, 1.0)
     p.seek(300)
     assert p.dirty.is_empty()
 }
@@ -181,7 +179,7 @@ test "filled shapes fade in" {
     assert pixel(p, 210, 195) == 0x404040
     p.seek(100)
     assert pixel(p, 210, 195) == 0
-    assert close(ink_of(p), 102.0 * 102.0, 1.0)
+    std.test.assert_close("filled square", ink_of(p), 102.0 * 102.0, 1.0)
 }
 
 /// Drawings are the same whether they are drawn in one go or bit by bit. Lines cross themselves, turn back, and have every
